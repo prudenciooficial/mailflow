@@ -183,6 +183,8 @@
       "moreFormatting": "更多格式",
       "aiAssist": "AI 助手",
       "aiWriteDraft": "生成草稿",
+      "aiWritePlaceholder": "邮件要说什么？例如：请求报价",
+      "aiWriteInstruction": "AI 草稿的指示",
       "aiImprove": "改进",
       "aiShorten": "精简",
       "aiFixGrammar": "修正语法",

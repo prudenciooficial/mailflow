@@ -173,6 +173,8 @@
       "aiGenerating": "생성 중…",
       "aiFixGrammar": "문법 수정",
       "aiWriteDraft": "초안 작성",
+      "aiWritePlaceholder": "이메일에 무엇을 쓸까요? 예: 견적 요청",
+      "aiWriteInstruction": "AI 초안 지시",
       "aiAssist": "AI 어시스트",
       "aiError": "AI 오류: {{message}}",
       "aiReply": "AI로 답장",

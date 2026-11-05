@@ -31,7 +31,7 @@ import { autoListsOf, openAutoRecipients, replyTypeFields, swapAccountFields } f
 import { resolveSignatureEnabled } from '../utils/composeSignature.js';
 import { UNDO_SEND_SECONDS, undoWindowMs, trackHeldSend, reopenCompose, sendErrorText } from '../utils/heldSend.js';
 import { openSentMessage } from '../utils/openSentMessage.js';
-import { aiReplyAvailable, loadReplyConversation, buildReplyPrompt, MAX_INSTRUCTION_CHARS } from '../utils/aiReply.js';
+import { aiReplyAvailable, loadReplyConversation, buildReplyPrompt, buildDraftPrompt, MAX_INSTRUCTION_CHARS } from '../utils/aiReply.js';
 import { frameGeometry } from '../utils/frameGeometry.js';
 import { AI_MESSAGE_MAX_CHARS } from '../aiActions.js';
 import { stripTags } from '../utils/stripTags.js';
@@ -914,8 +914,8 @@ export default function ComposeModal() {
 
   const handleAiAction = async (action) => {
     aiAbortRef.current?.abort();
-    // "Reply with AI" waits for the user's instruction before it asks for anything.
-    if (action === 'reply') {
+    // "Reply with AI" and "Write draft" wait for the user's instruction before they ask for anything.
+    if (action === 'reply' || action === 'draft') {
       setAiPanel({ action, status: 'input', instruction: '', text: '' });
       return;
     }
@@ -928,12 +928,7 @@ export default function ComposeModal() {
     const currentText = plaintextEmail ? body
       : (htmlMode ? stripTags(htmlSource) : (editor?.getText({ blockSeparator: '\n' }) ?? ''));
 
-    const toStr = [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])].join(', ');
     const PROMPTS = {
-      draft: {
-        system: 'You are a professional email writing assistant. Write a complete, well-structured email based on the provided subject and recipient context. Return only the email body text. Use plain text with no markdown or HTML. Use double newlines between paragraphs.',
-        user: `Subject: ${subject || '(none)'}\nTo: ${toStr || '(none)'}\n\nWrite a complete professional email.`,
-      },
       improve: {
         system: 'You are a professional email writing assistant. Improve the following email for clarity, tone, and professionalism. Return only the improved email body text. Use plain text with no markdown or HTML.',
         user: currentText.trim() || '(empty)',
@@ -947,7 +942,8 @@ export default function ComposeModal() {
         user: currentText.trim() || '(empty)',
       },
     };
-    const { system, user } = PROMPTS[action] || PROMPTS.draft;
+    if (!PROMPTS[action]) return;
+    const { system, user } = PROMPTS[action];
     // Improve, Shorten and Grammar replace the whole draft with their result (applyAiText), so
     // a draft cut to fit the request lost everything past the cut on Apply. One too long is
     // refused instead (#633).
@@ -973,6 +969,37 @@ export default function ComposeModal() {
     } catch (err) {
       if (err.name !== 'AbortError') {
         // Refused: AI is off for this user, or the writing assistant is off for everyone (#644).
+        const text = err.code === 'ai_user_disabled' ? t('compose.toolbar.aiNotAllowed')
+          : err.code === 'ai_feature_disabled' ? t('compose.toolbar.aiFeatureOff')
+            : err.message;
+        setAiPanel(p => p ? { ...p, status: 'error', text } : p);
+      }
+    }
+  };
+
+  // How the AI should end what it writes: the composer appends a signature that is on.
+  const closingContext = () => ({
+    senderName: fromAlias?.name || fromAccount?.sender_name || fromAccount?.name,
+    hasSignature: signatureEnabled && !!stripHtml(signatureContentRef.current || '').trim(),
+  });
+
+  // Writes a new email from the user's instruction, with the subject and recipients as context.
+  const generateDraft = async (instruction) => {
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    setAiPanel({ action: 'draft', status: 'generating', instruction, text: '' });
+    const to = [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])].join(', ');
+
+    try {
+      const fullText = await api.ai.chat(buildDraftPrompt({ instruction, subject, to, ...closingContext() }), {
+        purpose: 'compose',
+        signal: controller.signal,
+        onDelta: (text) => setAiPanel(p => p ? { ...p, text } : p),
+      });
+      setAiPanel(p => p ? { ...p, status: 'done', text: fullText } : p);
+    } catch (err) {
+      if (err.name !== 'AbortError') {
         const text = err.code === 'ai_user_disabled' ? t('compose.toolbar.aiNotAllowed')
           : err.code === 'ai_feature_disabled' ? t('compose.toolbar.aiFeatureOff')
             : err.message;
@@ -1010,8 +1037,7 @@ export default function ComposeModal() {
         leftOut: loaded.leftOut,
         instruction,
         subject,
-        senderName: fromAlias?.name || fromAccount?.sender_name || fromAccount?.name,
-        hasSignature: signatureEnabled && !!stripHtml(signatureContentRef.current || '').trim(),
+        ...closingContext(),
       });
       // What was left out is said under the suggestion, as a cut summary is (#633).
       setAiPanel(p => p ? { ...p, status: 'generating', partial } : p);
@@ -1035,6 +1061,8 @@ export default function ComposeModal() {
       }
     }
   };
+
+  const generateFromInstruction = (action, instruction) => (action === 'draft' ? generateDraft(instruction) : generateReply(instruction));
 
   const closeAiPanel = () => {
     aiAbortRef.current?.abort();
@@ -2589,7 +2617,7 @@ export default function ComposeModal() {
                   mobile
                   panel={aiPanel}
                   onInstructionChange={instruction => setAiPanel(p => p ? { ...p, instruction } : p)}
-                  onGenerate={generateReply}
+                  onGenerate={generateFromInstruction}
                   onApply={applyAiText}
                   onClose={closeAiPanel}
                 />
@@ -3196,7 +3224,7 @@ export default function ComposeModal() {
         <ComposeAiPanel
           panel={aiPanel}
           onInstructionChange={instruction => setAiPanel(p => p ? { ...p, instruction } : p)}
-          onGenerate={generateReply}
+          onGenerate={generateFromInstruction}
           onApply={applyAiText}
           onClose={closeAiPanel}
         />
@@ -3750,8 +3778,8 @@ function ColorMenuSection({ title, colors, activeColor, onColor, onClear, clearL
 }
 
 // The AI's suggestion above the editor, with Apply and Dismiss once it is ready. For "Reply with
-// AI" it also holds the instruction, which stays editable so the reply can be asked for again in
-// other words.
+// AI" and "Write draft" it also holds the instruction, which stays editable so the text can be
+// asked for again in other words.
 function ComposeAiPanel({ panel, mobile = false, onInstructionChange, onGenerate, onApply, onClose }) {
   const { t } = useTranslation();
   const busy = panel.status === 'reading' || panel.status === 'generating';
@@ -3760,14 +3788,16 @@ function ComposeAiPanel({ panel, mobile = false, onInstructionChange, onGenerate
     : { fontSize: 12, padding: '5px 14px', borderRadius: 6, cursor: 'pointer' };
   const primary = { ...buttonBase, background: 'var(--accent)', color: 'var(--accent-text)', border: 'none', fontWeight: 500 };
   const secondary = { ...buttonBase, background: 'none', border: '1px solid var(--border)', color: 'var(--text-secondary)' };
-  const generate = () => { if (!busy) onGenerate(panel.instruction); };
+  const generate = () => { if (!busy) onGenerate(panel.action, panel.instruction); };
   const replying = panel.action === 'reply';
+  // Writing a reply or a new email starts from an instruction; the other actions rework the text.
+  const instructed = replying || panel.action === 'draft';
 
   return (
     <div style={{ borderBottom: '1px solid var(--border-subtle)', background: 'var(--bg-secondary)', padding: mobile ? '10px 16px' : '10px 14px' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
         <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)' }}>
-          {replying ? t('compose.toolbar.aiReply') : t('compose.toolbar.aiPanelTitle')}
+          {replying ? t('compose.toolbar.aiReply') : instructed ? t('compose.toolbar.aiWriteDraft') : t('compose.toolbar.aiPanelTitle')}
         </span>
         <button
           onClick={onClose}
@@ -3775,15 +3805,15 @@ function ComposeAiPanel({ panel, mobile = false, onInstructionChange, onGenerate
           style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-tertiary)', fontSize: 16, lineHeight: 1, padding: '0 2px' }}
         >×</button>
       </div>
-      {replying && (
+      {instructed && (
         <div style={{ display: 'flex', gap: 8, marginBottom: panel.status === 'input' ? 0 : 8 }}>
           <input
             autoFocus
             value={panel.instruction}
             onChange={e => onInstructionChange(e.target.value)}
             onKeyDown={e => { if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); generate(); } }}
-            placeholder={t('compose.toolbar.aiReplyPlaceholder')}
-            aria-label={t('compose.toolbar.aiReplyInstruction')}
+            placeholder={replying ? t('compose.toolbar.aiReplyPlaceholder') : t('compose.toolbar.aiWritePlaceholder')}
+            aria-label={replying ? t('compose.toolbar.aiReplyInstruction') : t('compose.toolbar.aiWriteInstruction')}
             maxLength={MAX_INSTRUCTION_CHARS}
             style={{
               flex: 1, minWidth: 0, background: 'var(--bg-tertiary)', border: '1px solid var(--border)',

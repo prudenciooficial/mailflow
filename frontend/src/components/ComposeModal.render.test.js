@@ -1415,6 +1415,7 @@ describe('Reply with AI', () => {
   describe('in a new message', () => {
     before(() => mount({ accountId: 'acct', to: ['Bob <bob@example.invalid>'], cc: [], subject: 'Quote', body: '' }));
     after(() => unmount());
+    const draftField = () => document.querySelector('input[aria-label="compose.toolbar.aiWriteInstruction"]');
 
     test('Reply with AI is not offered, since there is nothing to reply to', async () => {
       await openAiMenu();
@@ -1422,15 +1423,48 @@ describe('Reply with AI', () => {
       assert.equal(button('compose.toolbar.aiReply'), undefined);
     });
 
-    test('Write draft writes from the subject and recipients, without asking for an instruction', async () => {
+    test('Write draft asks what to write before it writes anything', async () => {
       const asked = chats.length;
-      answer = 'Hi Bob,\n\nCould you send a quote?';
       await press(button('compose.toolbar.aiWriteDraft'));
+      assert.ok(draftField(), 'the instruction field is open');
+      assert.equal(document.activeElement?.getAttribute('aria-label'), 'compose.toolbar.aiWriteInstruction', 'and has the focus');
+      assert.equal(chats.length, asked, 'nothing is asked yet');
+      await typeInto(draftField(), 'ask for a quote for 500 boxes');
+      answer = 'Hi Bob,\n\nCould you send a quote for 500 boxes?\n\nThanks';
+      await click(button('compose.toolbar.aiReplyGenerate'));
       await React.act(async () => {});
-      assert.equal(instructionField(), null);
       assert.equal(chats.length, asked + 1);
-      assert.match(chats.at(-1)[1].content, /^Subject: Quote\nTo: Bob <bob@example\.invalid>/);
-      assert.equal(purposes.at(-1), 'compose');
+      const request = chats.at(-1).map(m => m.content).join('\n');
+      assert.match(request, /Subject: Quote\nTo: Bob <bob@example\.invalid>/);
+      assert.match(request, /Instruction for the email: ask for a quote for 500 boxes$/);
+      assert.match(request, /about 120 to 220 words/, 'a developed email, not a note');
+      assert.equal(purposes.at(-1), 'compose', 'asked for under the writing assistant');
+      assert.ok(draftField(), 'the instruction stays, to ask again in other words');
+    });
+
+    test('Apply keeps the blank lines between paragraphs', async () => {
+      await click(button('compose.toolbar.aiApply'));
+      const editor = document.querySelector('.ProseMirror').editor;
+      assert.equal(editor.getHTML(), '<p>Hi Bob,</p><p></p><p>Could you send a quote for 500 boxes?</p><p></p><p>Thanks</p>');
+    });
+
+    test('says so when the administrator has turned AI off for the user', async () => {
+      await openAiMenu();
+      await press(button('compose.toolbar.aiWriteDraft'));
+      refusal = { code: 'ai_user_disabled' };
+      try {
+        await click(button('compose.toolbar.aiReplyGenerate'));
+        await React.act(async () => {});
+      } finally { refusal = null; }
+      assert.match(document.querySelector('[role="alert"]')?.textContent || '', /compose\.toolbar\.aiNotAllowed/);
+    });
+
+    test('with the field left empty, it writes from the subject on its own', async () => {
+      await openAiMenu();
+      await press(button('compose.toolbar.aiWriteDraft'));
+      await click(button('compose.toolbar.aiReplyGenerate'));
+      await React.act(async () => {});
+      assert.match(chats.at(-1)[1].content, /Instruction for the email: Write a suitable email for this subject\.$/);
     });
   });
 });

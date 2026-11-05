@@ -183,6 +183,8 @@
       "moreFormatting": "Plus de mise en forme",
       "aiAssist": "Assistance IA",
       "aiWriteDraft": "Rédiger un brouillon",
+      "aiWritePlaceholder": "Que doit dire l'e-mail ? Ex. : demander un devis",
+      "aiWriteInstruction": "Instruction pour le brouillon de l'IA",
       "aiImprove": "Améliorer",
       "aiShorten": "Raccourcir",
       "aiFixGrammar": "Corriger la grammaire",

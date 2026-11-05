@@ -183,6 +183,8 @@
       "moreFormatting": "Más formato",
       "aiAssist": "Asistente IA",
       "aiWriteDraft": "Redactar borrador",
+      "aiWritePlaceholder": "¿Qué debe decir el correo? P. ej.: pedir un presupuesto",
+      "aiWriteInstruction": "Instrucción para el borrador de la IA",
       "aiImprove": "Mejorar",
       "aiShorten": "Acortar",
       "aiFixGrammar": "Corregir gramática",

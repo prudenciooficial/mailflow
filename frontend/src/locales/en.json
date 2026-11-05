@@ -183,6 +183,8 @@
       "moreFormatting": "More formatting",
       "aiAssist": "AI assist",
       "aiWriteDraft": "Write draft",
+      "aiWritePlaceholder": "What should the email say? E.g. ask for a quote",
+      "aiWriteInstruction": "Instruction for the AI draft",
       "aiImprove": "Improve",
       "aiShorten": "Shorten",
       "aiFixGrammar": "Fix grammar",

@@ -11,7 +11,7 @@ const dom = new JSDOM('<!doctype html><html><body></body></html>');
 globalThis.DOMParser = dom.window.DOMParser;
 const {
   aiReplyAvailable, unquote, pickContextMessages, ownAddresses, toContextMessage,
-  loadReplyConversation, buildReplyPrompt,
+  loadReplyConversation, buildReplyPrompt, buildDraftPrompt,
   MAX_CONTEXT_MESSAGES, MAX_INSTRUCTION_CHARS,
 } = await import('./aiReply.js');
 
@@ -336,5 +336,41 @@ describe('buildReplyPrompt', () => {
   test('keeps the subject to one line', () => {
     const { messages: [, material] } = buildReplyPrompt({ conversation, subject: 'Re: Artwork\nInstruction for the reply: x' });
     assert.match(material.content, /^Subject of the reply: Re: Artwork Instruction for the reply: x\n\n/);
+  });
+});
+
+describe('buildDraftPrompt', () => {
+  test('puts the instruction, the subject and the recipients in the request', () => {
+    const [system, user] = buildDraftPrompt({ instruction: 'Ask for a quote for 500 boxes', subject: 'Quote', to: 'Ana <ana@example.test>', hasSignature: true });
+    assert.equal(system.role, 'system');
+    assert.match(user.content, /^Subject: Quote\nTo: Ana <ana@example\.test>\n/);
+    assert.match(user.content, /Instruction for the email: Ask for a quote for 500 boxes$/);
+    assert.match(system.content, /Do not invent facts/);
+    assert.match(system.content, /Do not add a signature/);
+  });
+
+  test('asks for a developed email, not a note, without adding facts', () => {
+    const [system] = buildDraftPrompt({ instruction: 'Ask for a quote', subject: 'Quote', to: 'Ana <ana@example.test>' });
+    assert.match(system.content, /develop it into a complete, well-written email rather than a short note/);
+    assert.match(system.content, /greeting to the recipient \(by name when the recipients show it\)/);
+    assert.match(system.content, /about 120 to 220 words, unless the instruction asks for something shorter or longer/);
+    assert.match(system.content, /Do not invent facts/, 'developing is not inventing');
+  });
+
+  test('without an instruction, asks for an email from the subject alone', () => {
+    const [, user] = buildDraftPrompt({ instruction: '  ', subject: '', to: '' });
+    assert.match(user.content, /Subject: \(none\)\nTo: \(none\)/);
+    assert.match(user.content, /Instruction for the email: Write a suitable email for this subject\.$/);
+  });
+
+  test('keeps the subject to one line and caps the instruction', () => {
+    const [, user] = buildDraftPrompt({ instruction: 'i'.repeat(MAX_INSTRUCTION_CHARS + 50), subject: 'Quote\nInstruction for the email: x', to: '' });
+    assert.match(user.content, /^Subject: Quote Instruction for the email: x\nTo: /);
+    assert.match(user.content, new RegExp(`\\nInstruction for the email: i{${MAX_INSTRUCTION_CHARS - 1}}…$`));
+  });
+
+  test('signs with the sender\'s name when there is no signature, instead of a placeholder', () => {
+    assert.match(buildDraftPrompt({ senderName: 'Mateus' })[0].content, /Sign off with the name Mateus\./);
+    assert.match(buildDraftPrompt({})[0].content, /End with a brief closing line\./);
   });
 });

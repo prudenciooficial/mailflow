@@ -183,6 +183,8 @@
       "moreFormatting": "Weitere Formatierung",
       "aiAssist": "KI-Assistent",
       "aiWriteDraft": "Entwurf schreiben",
+      "aiWritePlaceholder": "Was soll die E-Mail sagen? Z. B. um ein Angebot bitten",
+      "aiWriteInstruction": "Anweisung für den KI-Entwurf",
       "aiImprove": "Verbessern",
       "aiShorten": "Kürzen",
       "aiFixGrammar": "Grammatik korrigieren",

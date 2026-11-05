@@ -183,6 +183,8 @@
       "moreFormatting": "Mais formatação",
       "aiAssist": "Assistente de IA",
       "aiWriteDraft": "Escrever rascunho",
+      "aiWritePlaceholder": "O que escrever? Ex.: peça um orçamento",
+      "aiWriteInstruction": "Instrução para o rascunho da IA",
       "aiImprove": "Melhorar",
       "aiShorten": "Encurtar",
       "aiFixGrammar": "Corrigir gramática",

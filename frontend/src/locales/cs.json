@@ -715,6 +715,8 @@
       "moreFormatting": "Další formátování",
       "aiAssist": "Pomoc AI",
       "aiWriteDraft": "Napsat návrh",
+      "aiWritePlaceholder": "Co má e-mail říct? Např. požádej o cenovou nabídku",
+      "aiWriteInstruction": "Pokyn pro koncept AI",
       "aiImprove": "Vylepšit",
       "aiShorten": "Zkrátit",
       "aiFixGrammar": "Opravit gramatiku",

@@ -183,6 +183,8 @@
       "moreFormatting": "Więcej opcji formatowania",
       "aiAssist": "Asystent AI",
       "aiWriteDraft": "Napisz wersję roboczą",
+      "aiWritePlaceholder": "Co ma zawierać e-mail? Np. poproś o wycenę",
+      "aiWriteInstruction": "Polecenie dla szkicu AI",
       "aiImprove": "Ulepsz",
       "aiShorten": "Skróć",
       "aiFixGrammar": "Popraw gramatykę",
