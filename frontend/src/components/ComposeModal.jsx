@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, forwardRef } from 'react';
+import { flushSync } from 'react-dom';
 import { createComposeSwitch } from '../utils/composeSwitch.js';
 import { shouldAutosave, isAutosaveDue } from '../utils/draftAutosave.js';
 import { useTranslation } from 'react-i18next';
@@ -24,17 +25,23 @@ import { PasteWithoutPageColors } from '../utils/editorPaste.js';
 import { pasteWithoutPageColors } from '../utils/contentEditablePaste.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 import { resolveInitialFrom } from '../utils/defaultSender.js';
-import { initialComposeFocus, isComposeSendShortcut } from '../utils/composeFromMessage.js';
+import { initialComposeFocus, isComposeSendShortcut, isSendLaterShortcut } from '../utils/composeFromMessage.js';
 import { unproxyImages } from '../utils/imageProxy.js';
 import { autoListsOf, openAutoRecipients, replyTypeFields, swapAccountFields } from '../utils/autoRecipients.js';
 import { resolveSignatureEnabled } from '../utils/composeSignature.js';
-import { UNDO_SEND_SECONDS, undoWindowMs, trackHeldSend, reopenCompose } from '../utils/heldSend.js';
+import { UNDO_SEND_SECONDS, undoWindowMs, trackHeldSend, reopenCompose, sendErrorText } from '../utils/heldSend.js';
 import { openSentMessage } from '../utils/openSentMessage.js';
-import { loadReplyConversation, buildReplyPrompt, buildDraftPrompt, MAX_INSTRUCTION_CHARS } from '../utils/aiReply.js';
+import { aiReplyAvailable, loadReplyConversation, buildReplyPrompt, buildDraftPrompt, MAX_INSTRUCTION_CHARS } from '../utils/aiReply.js';
 import { frameGeometry } from '../utils/frameGeometry.js';
 import { AI_MESSAGE_MAX_CHARS } from '../aiActions.js';
 import { stripTags } from '../utils/stripTags.js';
 import { aiTextToHtml } from '../utils/aiText.js';
+import { browserTimeZone, checkSendAt, formatSendAt } from '../utils/scheduleTimes.js';
+import {
+  DUE_MARGIN_MS, SCHEDULE_UNDO_MS, UNDO_FOR, createEditHold, isScheduledEdit, needsConfirmation, newClientKey, once,
+  openScheduledView, scheduleErrorText, sendNowUndoMs, undoSchedule, undoSendNow,
+} from '../utils/scheduledCompose.js';
+import { ComposeQuestion, ScheduledStrip, SendLaterIcon, SendLaterMenu, SendLaterSheet } from './SendLater.jsx';
 
 // Resize an image blob/file to max maxW pixels wide, preserving aspect ratio.
 // Returns a Promise<string> of a base64 data URL.
@@ -212,6 +219,9 @@ export default function ComposeModal() {
 
   const isReply = !!(composeData?.isReply || composeData?.isReplyAll);
   const isForward = !!composeData?.isForward;
+  // A scheduled message opened to change it (#543, utils/scheduledCompose.js): held while it is
+  // open, saved with Update, and never autosaved to Drafts.
+  const scheduledEdit = isScheduledEdit(composeData) ? composeData.scheduled : null;
 
   // Precedence lives in resolveInitialFrom, which is unit tested. The rung that matters
   // here is the configured default sender: in the unified inbox there is no selected
@@ -242,7 +252,7 @@ export default function ComposeModal() {
     const account = accounts.find(a => a.id === resolveFrom(fromValue).accountId);
     const opened = openAutoRecipients(
       { to: parseChips(composeData?.to), cc: parseChips(composeData?.cc), bcc: parseChips(composeData?.bcc) },
-      autoListsOf(composeData?.draftUid != null || composeData?.restored ? null : account),
+      autoListsOf(composeData?.draftUid != null || composeData?.restored || scheduledEdit ? null : account),
     );
     return { ...opened, auto: { ...opened.auto, accountId: account?.id ?? null } };
   });
@@ -275,6 +285,29 @@ export default function ComposeModal() {
   // Given back with a message reopened after undo send; drafts do not carry attachments.
   const [attachments, setAttachments] = useState(() => composeData?.attachments || []);
   const [fwdAttachments, setFwdAttachments] = useState(() => composeData?.forwardedAttachments || []);
+  // Send later (#543). A scheduled message keeps the stored attachments still listed here
+  // (metadata only: the bytes stay on the server) and goes at scheduledAt unless changed.
+  const [scheduledAttachments, setScheduledAttachments] = useState(() => scheduledEdit?.attachments || []);
+  const [scheduledAt] = useState(() => scheduledEdit?.sendAt || null);
+  const [sendLaterOpen, setSendLaterOpen] = useState(false);
+  // Where the edit-mode menu opens: its first level, or straight at the times (Change).
+  const [sendLaterView, setSendLaterView] = useState('root');
+  // What scheduling asks: { kind: 'confirm', code, sendNow, retry }, 'unscheduleAttachments' or 'closeEdit'.
+  const [scheduleQuestion, setScheduleQuestion] = useState(null);
+  // Whether this composer holds the scheduled message it edits; Update and Unschedule need it.
+  const [holdReady, setHoldReady] = useState(false);
+  // What the message was before the hold (the server's statusBefore).
+  const statusBeforeRef = useRef(null);
+  const sendLaterBtnRef = useRef(null);
+  const holdRef = useRef(null);
+  // One create key per composer (the server dedupes on it), so a double click or a retry after
+  // a lost response never schedules the message twice.
+  const clientKeyRef = useRef(null);
+  // Send, Send later and Update all pass the empty-subject and forgotten-attachment warnings; the
+  // warning's "Send anyway" carries on with whichever raised it.
+  const warnContinueRef = useRef(null);
+  // Whether the warning showing was raised by scheduling: its button then says Schedule anyway.
+  const [warnSchedules, setWarnSchedules] = useState(false);
 
   // Baseline values captured at open time — updated after each successful keep-open save
   // so isDirty() reflects changes since the last save, not since the modal opened.
@@ -294,6 +327,13 @@ export default function ComposeModal() {
   const unsavedRestoreRef = useRef(!!composeData?.restored);
   const [showCc, setShowCc] = useState(autoInit.cc.length > 0);
   const [showBcc, setShowBcc] = useState(autoInit.bcc.length > 0);
+  const ccInputRef = useRef(null);
+  const bccInputRef = useRef(null);
+  // A row opened from its button takes the cursor; one that opens by itself (an automatic Cc or
+  // Bcc, Reply All) leaves it where it is. flushSync mounts the row within the click, because iOS
+  // raises the keyboard only for focus given while it is handling the tap.
+  const openCc = () => { flushSync(() => setShowCc(true)); ccInputRef.current?.focus(); };
+  const openBcc = () => { flushSync(() => setShowBcc(true)); bccInputRef.current?.focus(); };
 
   // Re-apply on mount — guards against Zustand state not being ready during first render
   useEffect(() => {
@@ -344,6 +384,9 @@ export default function ComposeModal() {
   const [htmlMode, setHtmlMode] = useState(false);
   const [htmlSource, setHtmlSource] = useState('');
   const [aiStatus, setAiStatus] = useState(null);
+  // A reply's AI menu offers Reply with AI in place of Write draft only where the reading pane
+  // offers it: with both the writing assistant and summaries on.
+  const aiReplyEnabled = isReply && aiReplyAvailable(aiStatus, plaintextEmail);
   // A reply opened by the message view's "Reply with AI" starts with the panel waiting for the
   // instruction.
   const [aiPanel, setAiPanel] = useState(() => (composeData?.aiReply && isReply
@@ -859,6 +902,13 @@ export default function ComposeModal() {
       e.preventDefault();
       e.stopPropagation();
       handleSend();
+    } else if (isSendLaterShortcut(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      // With nothing to schedule yet (no recipient, or the hold not taken), it does what Send
+      // would, so the same checks speak, rather than open a menu that can do nothing.
+      if (noRecipients || (scheduledEdit && !holdReady)) handleSend();
+      else if (!sending) { setSendLaterView('root'); setSendLaterOpen(true); }
     }
   };
 
@@ -927,49 +977,23 @@ export default function ComposeModal() {
     }
   };
 
-  // Writes from the user's instruction: a reply from the conversation, or a new email from its
-  // subject and recipients. For a reply the conversation is read first (the panel says so
-  // meanwhile); then the text streams in like the other actions.
-  const generateFromInstruction = async (action, instruction) => {
+  // How the AI should end what it writes: the composer appends a signature that is on.
+  const closingContext = () => ({
+    senderName: fromAlias?.name || fromAccount?.sender_name || fromAccount?.name,
+    hasSignature: signatureEnabled && !!stripHtml(signatureContentRef.current || '').trim(),
+  });
+
+  // Writes a new email from the user's instruction, with the subject and recipients as context.
+  const generateDraft = async (instruction) => {
     aiAbortRef.current?.abort();
     const controller = new AbortController();
     aiAbortRef.current = controller;
-    const replying = action === 'reply';
-    setAiPanel({ action, status: replying ? 'reading' : 'generating', instruction, text: '' });
-    const closing = {
-      senderName: fromAlias?.name || fromAccount?.sender_name || fromAccount?.name,
-      hasSignature: signatureEnabled && !!stripHtml(signatureContentRef.current || '').trim(),
-    };
+    setAiPanel({ action: 'draft', status: 'generating', instruction, text: '' });
+    const to = [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])].join(', ');
 
     try {
-      let messages;
-      if (replying) {
-        if (!aiReplyConversationRef.current) {
-          const conversation = await loadReplyConversation({
-            threadId: composeData?.threadId,
-            inReplyTo: composeData?.inReplyTo,
-            accountId: composeData?.accountId,
-            quotedBody,
-            originalFrom: composeData?.originalFrom,
-            accounts,
-          }, { getThread: api.getThread, getMessageBody: api.getMessageBody, resolveMessage: api.resolveMessage });
-          // Kept only when something was found, so a failed load is tried again next time.
-          if (conversation.messages.length) aiReplyConversationRef.current = conversation;
-        }
-        if (controller.signal.aborted) return;
-        const loaded = aiReplyConversationRef.current || { messages: [], leftOut: 0 };
-        const reply = buildReplyPrompt({ conversation: loaded.messages, leftOut: loaded.leftOut, instruction, subject, ...closing });
-        messages = reply.messages;
-        // What did not fit is said under the suggestion, as a cut summary is (#633).
-        setAiPanel(p => p ? { ...p, status: 'generating', partial: reply.partial } : p);
-      } else {
-        const to = [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])].join(', ');
-        messages = buildDraftPrompt({ instruction, subject, to, ...closing });
-      }
-      const fullText = await api.ai.chat(messages, {
-        // A reply is written from received mail, which the summaries switch covers; a new email
-        // only from what the user typed, which the writing assistant's does (#644).
-        purpose: replying ? 'summarize' : 'compose',
+      const fullText = await api.ai.chat(buildDraftPrompt({ instruction, subject, to, ...closingContext() }), {
+        purpose: 'compose',
         signal: controller.signal,
         onDelta: (text) => setAiPanel(p => p ? { ...p, text } : p),
       });
@@ -984,6 +1008,62 @@ export default function ComposeModal() {
     }
   };
 
+  // Writes the reply from the conversation and the user's instruction. The conversation is read
+  // first (the panel says so meanwhile); then the text streams in like the other actions.
+  const generateReply = async (instruction) => {
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    setAiPanel({ action: 'reply', status: 'reading', instruction, text: '' });
+
+    try {
+      if (!aiReplyConversationRef.current) {
+        const conversation = await loadReplyConversation({
+          threadId: composeData?.threadId,
+          inReplyTo: composeData?.inReplyTo,
+          accountId: composeData?.accountId,
+          quotedBody,
+          originalFrom: composeData?.originalFrom,
+          subject,
+          accounts,
+        }, { getThread: api.getThread, getMessageBody: api.getMessageBody, resolveMessage: api.resolveMessage });
+        // Kept only when something was found, so a failed load is tried again next time.
+        if (conversation.messages.length) aiReplyConversationRef.current = conversation;
+      }
+      if (controller.signal.aborted) return;
+      const loaded = aiReplyConversationRef.current || { messages: [], leftOut: 0 };
+      const { messages, partial } = buildReplyPrompt({
+        conversation: loaded.messages,
+        leftOut: loaded.leftOut,
+        instruction,
+        subject,
+        ...closingContext(),
+      });
+      // What was left out is said under the suggestion, as a cut summary is (#633).
+      setAiPanel(p => p ? { ...p, status: 'generating', partial } : p);
+      const fullText = await api.ai.chat(messages, {
+        // A draft written from received mail: the server holds it to both the writing assistant
+        // and summaries switches (#644).
+        purpose: 'reply',
+        signal: controller.signal,
+        onDelta: (text) => setAiPanel(p => p ? { ...p, text } : p),
+      });
+      setAiPanel(p => p ? { ...p, status: 'done', text: fullText } : p);
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        // Refused: AI is off for this user, or one of the two switches is off for everyone, which
+        // the message names.
+        const text = err.code === 'ai_user_disabled' ? t('compose.toolbar.aiNotAllowed')
+          : err.code === 'ai_feature_disabled'
+            ? t(err.feature === 'summarize' ? 'message.aiFeatureOff' : 'compose.toolbar.aiFeatureOff')
+            : err.message;
+        setAiPanel(p => p ? { ...p, status: 'error', text } : p);
+      }
+    }
+  };
+
+  const generateFromInstruction = (action, instruction) => (action === 'draft' ? generateDraft(instruction) : generateReply(instruction));
+
   const closeAiPanel = () => {
     aiAbortRef.current?.abort();
     setAiPanel(null);
@@ -995,29 +1075,34 @@ export default function ComposeModal() {
     setAiPanel(null);
   };
 
-  const handleSend = async ({ skipSubjectWarn = false, skipAttachWarn = false } = {}) => {
-    if (useStore.getState().user?.id !== composeOwner) return;
-    if (sending || sendingRef.current || sendWaitingRef.current) return;
+  // The checks Send, Send later and Update share, in this order. Resolves the sender, or null when
+  // the message cannot go yet. `resume(opts)` carries on later: once a draft save in progress is
+  // done, or from a warning's "Send anyway".
+  const readyToSubmit = async ({ skipSubjectWarn = false, skipAttachWarn = false } = {}, resume, { scheduling = false } = {}) => {
+    if (useStore.getState().user?.id !== composeOwner) return null;
+    if (sending || sendingRef.current || sendWaitingRef.current) return null;
     if (composeSwitchRef.current?.isSaving()) {
       sendWaitingRef.current = true;
       try { await composeSwitchRef.current.waitForIdle(); }
       finally { sendWaitingRef.current = false; }
       const active = useStore.getState();
-      if (!active.composing || active.composeSession !== composeSession) return;
-      return sendRef.current({ skipSubjectWarn, skipAttachWarn });
+      if (active.composing && active.composeSession === composeSession) resume({ skipSubjectWarn, skipAttachWarn });
+      return null;
     }
-    if (unsupportedSenderRef.current) { setError(t('compose.unsupportedDraftFrom', { defaultValue: 'Choose a configured sender before saving or sending this draft.' })); return false; }
+    if (unsupportedSenderRef.current) { setError(t('compose.unsupportedDraftFrom', { defaultValue: 'Choose a configured sender before saving or sending this draft.' })); return null; }
     if (composeData?.unresolvedExternalAttachments) {
       setError(t('compose.draftHasAttachments'));
-      return;
+      return null;
     }
     const { accountId, aliasId } = resolveFrom(fromValue);
     const toFinal = [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])];
-    if (!toFinal.length || !accountId) return;
+    if (!toFinal.length || !accountId) return null;
 
     if (!skipSubjectWarn && subject.trim() === '') {
+      warnContinueRef.current = resume;
+      setWarnSchedules(scheduling);
       setShowEmptySubjectWarn(true);
-      return;
+      return null;
     }
 
     if (!skipAttachWarn) {
@@ -1027,22 +1112,23 @@ export default function ComposeModal() {
       const keywords = t('compose.attachmentKeywords').split('|');
       const lower = composedText.toLowerCase();
       const hasAttachmentWord = keywords.some(kw => lower.includes(kw.toLowerCase()));
-      const hasNoAttachment = attachments.length === 0 && fwdAttachments.length === 0;
+      const hasNoAttachment = attachments.length === 0 && fwdAttachments.length === 0 && scheduledAttachments.length === 0;
       if (hasAttachmentWord && hasNoAttachment) {
+        warnContinueRef.current = resume;
+        setWarnSchedules(scheduling);
         setShowForgottenAttachWarn(true);
-        return;
+        return null;
       }
     }
+    return { accountId, aliasId };
+  };
+  const continueAfterWarning = (opts) => (warnContinueRef.current || sendRef.current)(opts);
 
-    localStorage.setItem('mailflow_last_from_account', accountId);
-    sendingRef.current = true;
-    setSending(true);
-    setError('');
+  // The message as Send, Send later and Update send it (design 5.1): the request body without
+  // the undo window and the draft pointer, and what the composer needs to put it back.
+  const buildSendPayload = (accountId, aliasId) => {
+    const toFinal = [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])];
     const bodyToSend = plaintextEmail ? body : (htmlMode ? htmlSource : (editor?.getHTML() ?? ''));
-    // crypto.randomUUID needs a secure context; fall back for plain-HTTP LAN deployments.
-    if (!idempotencyKeyRef.current) {
-      idempotencyKeyRef.current = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    }
     const ccFinal = [...ccChips, ...(ccInput.trim() ? [ccInput.trim()] : [])];
     const bccFinal = [...bccChips, ...(bccInput.trim() ? [bccInput.trim()] : [])];
     // Taken with the recipients it describes: From stays usable while the request is out.
@@ -1052,42 +1138,98 @@ export default function ComposeModal() {
       : null;
     const savedDraft = draftPointerRef.current;
     const hasDraft = savedDraft.uid != null && savedDraft.folder != null && savedDraft.accountId;
+    const payload = {
+      accountId,
+      ...(aliasId ? { aliasId } : {}),
+      to: toFinal,
+      cc: ccFinal,
+      bcc: bccFinal,
+      subject,
+      // Images shown through MailFlow's proxy go out as the email's own references.
+      body: plaintextEmail ? bodyToSend : unproxyImages(bodyToSend),
+      bodyIsHtml: !plaintextEmail,
+      ...(quotedBody ? { quotedBody } : {}),
+      ...(sentQuotedHtml != null ? { quotedBodyHtml: unproxyImages(sentQuotedHtml) } : {}),
+      // Off sends an empty override, or the server would add the account's signature.
+      ...(!signatureEnabled || signatureContentRef.current || fromSignature != null || composeData?.signature !== undefined
+        ? { editedSignature: !signatureEnabled ? '' : plaintextEmail ? plainSig : unproxyImages(signatureContentRef.current) }
+        : {}),
+      inReplyTo: composeData?.inReplyTo,
+      references: composeData?.references || undefined,
+      ...(priority !== 'normal' ? { priority } : {}),
+      ...(attachments.length ? {
+        attachments: attachments.map(a => ({
+          filename: a.name,
+          content: a.data,
+          encoding: 'base64',
+          contentType: a.type || 'application/octet-stream',
+        })),
+      } : {}),
+      // Attachments of forwarded messages go by part; whole messages forwarded as attachments
+      // (#466) go by id, and the server attaches each one's raw source as an .eml.
+      ...(fwdAttachments.some(a => !a.asMessage) ? {
+        forwardedAttachments: fwdAttachments.filter(a => !a.asMessage).map(a => ({ messageId: a.messageId, part: a.part })),
+      } : {}),
+      ...(fwdAttachments.some(a => a.asMessage) ? {
+        forwardedMessages: fwdAttachments.filter(a => a.asMessage).map(a => a.messageId),
+      } : {}),
+    };
+    return { accountId, aliasId, toFinal, ccFinal, bccFinal, bodyToSend, sentQuotedHtml, autoAtSend, savedDraft, hasDraft, payload };
+  };
+
+  // Everything needed to put a message back in front of the user exactly as it went, attachments
+  // included: after an undone send or schedule, or a send that failed once this composer is gone.
+  // `built` is buildSendPayload's result.
+  const buildRestoreData = ({ accountId, aliasId, toFinal, ccFinal, bccFinal, bodyToSend, sentQuotedHtml, autoAtSend, savedDraft, hasDraft }) => ({
+    ...composeData,
+    accountId,
+    aliasId: aliasId || undefined,
+    draftUid: hasDraft ? savedDraft.uid : null,
+    draftFolder: hasDraft ? savedDraft.folder : null,
+    draftAccountId: hasDraft ? savedDraft.accountId : null,
+    to: toFinal,
+    cc: ccFinal,
+    bcc: bccFinal,
+    subject,
+    body: bodyToSend,
+    quotedBody,
+    quotedBodyHtml: sentQuotedHtml,
+    // '' means no signature. The composer reads this as HTML, so plain text is escaped.
+    signature: !signatureEnabled ? ''
+      : plaintextEmail
+        ? plainSig.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        : signatureContentRef.current,
+    attachments,
+    forwardedAttachments: fwdAttachments,
+    priority,
+    restored: true,
+    autoRecipients: autoAtSend,
+    draftWasPreExisting: draftWasPreExisting.current,
+    sendError: undefined,
+    // A message put back this way is the user's own text, not a request for another reply.
+    aiReply: undefined,
+  });
+
+  const handleSend = async (opts = {}) => {
+    // A scheduled message being edited is saved, not sent (Ctrl+Enter is Update there).
+    if (scheduledEdit) return updateRef.current(opts);
+    const from = await readyToSubmit(opts, o => sendRef.current(o));
+    if (!from) return;
+    const { accountId, aliasId } = from;
+
+    localStorage.setItem('mailflow_last_from_account', accountId);
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    // crypto.randomUUID needs a secure context; fall back for plain-HTTP LAN deployments.
+    if (!idempotencyKeyRef.current) {
+      idempotencyKeyRef.current = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+    const built = buildSendPayload(accountId, aliasId);
+    const { savedDraft, hasDraft, payload } = built;
     try {
       const sendResult = await api.post('/mail/send', {
-        accountId,
-        ...(aliasId ? { aliasId } : {}),
-        to: toFinal,
-        cc: ccFinal,
-        bcc: bccFinal,
-        subject,
-        // Images shown through MailFlow's proxy go out as the email's own references.
-        body: plaintextEmail ? bodyToSend : unproxyImages(bodyToSend),
-        bodyIsHtml: !plaintextEmail,
-        ...(quotedBody ? { quotedBody } : {}),
-        ...(sentQuotedHtml != null ? { quotedBodyHtml: unproxyImages(sentQuotedHtml) } : {}),
-        // Off sends an empty override, or the server would add the account's signature.
-        ...(!signatureEnabled || signatureContentRef.current || fromSignature != null || composeData?.signature !== undefined
-          ? { editedSignature: !signatureEnabled ? '' : plaintextEmail ? plainSig : unproxyImages(signatureContentRef.current) }
-          : {}),
-        inReplyTo: composeData?.inReplyTo,
-        references: composeData?.references || undefined,
-        ...(priority !== 'normal' ? { priority } : {}),
-        ...(attachments.length ? {
-          attachments: attachments.map(a => ({
-            filename: a.name,
-            content: a.data,
-            encoding: 'base64',
-            contentType: a.type || 'application/octet-stream',
-          })),
-        } : {}),
-        // Attachments of forwarded messages go by part; whole messages forwarded as attachments
-        // (#466) go by id, and the server attaches each one's raw source as an .eml.
-        ...(fwdAttachments.some(a => !a.asMessage) ? {
-          forwardedAttachments: fwdAttachments.filter(a => !a.asMessage).map(a => ({ messageId: a.messageId, part: a.part })),
-        } : {}),
-        ...(fwdAttachments.some(a => a.asMessage) ? {
-          forwardedMessages: fwdAttachments.filter(a => a.asMessage).map(a => a.messageId),
-        } : {}),
+        ...payload,
         // The server holds the message this long so it can still be undone, and deletes the
         // draft only once the message is delivered.
         undoSeconds: UNDO_SEND_SECONDS,
@@ -1148,35 +1290,7 @@ export default function ComposeModal() {
       if (sendResult?.pending) {
         // Everything needed to put this message back in front of the user exactly as it was sent,
         // attachments included, if they undo it or it fails once this composer is gone.
-        const restoreData = {
-          ...composeData,
-          accountId,
-          aliasId: aliasId || undefined,
-          draftUid: hasDraft ? savedDraft.uid : null,
-          draftFolder: hasDraft ? savedDraft.folder : null,
-          draftAccountId: hasDraft ? savedDraft.accountId : null,
-          to: toFinal,
-          cc: ccFinal,
-          bcc: bccFinal,
-          subject,
-          body: bodyToSend,
-          quotedBody,
-          quotedBodyHtml: sentQuotedHtml,
-          // '' means no signature. The composer reads this as HTML, so plain text is escaped.
-          signature: !signatureEnabled ? ''
-            : plaintextEmail
-              ? plainSig.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-              : signatureContentRef.current,
-          attachments,
-          forwardedAttachments: fwdAttachments,
-          priority,
-          restored: true,
-          autoRecipients: autoAtSend,
-          draftWasPreExisting: draftWasPreExisting.current,
-          sendError: undefined,
-          // A message reopened by Undo is the user's own text, not a request for another reply.
-          aiReply: undefined,
-        };
+        const restoreData = buildRestoreData(built);
         const pendingId = sendResult.pendingId;
         const undoMs = undoWindowMs(sendResult.remainingMs);
         const shownSubject = subject || t('common.noSubject');
@@ -1214,7 +1328,7 @@ export default function ComposeModal() {
       }
       reportSent(sendResult);
     } catch (err) {
-      setError(err.message);
+      setError(sendErrorText(err, t));
       sendingRef.current = false;
       setSending(false);
     }
@@ -1222,6 +1336,322 @@ export default function ComposeModal() {
 
   const sendRef = useRef(null);
   sendRef.current = handleSend;
+
+  // What the composer was, kept with a scheduled message (the spec's `compose`), so the Scheduled
+  // view can open it the same way again.
+  const composeContext = () => ({
+    ...(isReply ? { isReply: true, isReplyAll: replyAll } : {}),
+    ...(isForward ? { isForward: true } : {}),
+    ...(composeData?.threadId ? { threadId: composeData.threadId } : {}),
+    ...(composeData?.originalFrom ? { originalFrom: composeData.originalFrom } : {}),
+    ...(composeData?.allRecipients ? { allRecipients: composeData.allRecipients } : {}),
+  });
+
+  // After Send later or Update the composer closes as after Send, and a toast says when it goes,
+  // with View, and for a new schedule Undo: the message is cancelled and comes back in the
+  // composer as it was, as after undo send. It runs once this composer is gone, so it uses only
+  // the store and what was captured here.
+  const reportScheduled = (sendAt, undo = null) => {
+    const owner = composeOwner;
+    addNotification({
+      title: t('compose.scheduleSend.scheduledFor', { when: formatSendAt(sendAt) }),
+      body: subject || t('common.noSubject'),
+      onAction: () => openScheduledView(useStore),
+      ...(undo ? {
+        undoMs: SCHEDULE_UNDO_MS,
+        // Another action on this message in the Scheduled view dismisses this Undo (UNDO_FOR).
+        [UNDO_FOR]: undo.id,
+        // Once only: a second click while the toast fades out must not reopen it twice.
+        onUndo: once(() => {
+          if (useStore.getState().user?.id !== owner) return;
+          return undoSchedule(undo, {
+            cancel: api.scheduled.cancel,
+            reopen: data => reopenCompose(useStore, data),
+            notify: n => useStore.getState().addNotification(n),
+            // Open goes to the message there, highlighted: a deleted one can be restored for minutes.
+            openView: () => openScheduledView(useStore, undo.id),
+            t,
+          });
+        }),
+      } : {}),
+    });
+  };
+  const closeIfStillOpen = () => {
+    const active = useStore.getState();
+    if (active.user?.id !== composeOwner) return false;
+    if (active.composing && active.composeSession === composeSession) closeCompose();
+    return true;
+  };
+
+  // Send later (design 2.2): the server stores the message and, once that committed, deletes the
+  // draft it was written in. The create key makes a retry find the message the first try made.
+  const handleSchedule = async (sendAt, opts = {}) => {
+    if (scheduledEdit) return updateRef.current({ ...opts, sendAt });
+    const from = await readyToSubmit(opts, o => scheduleRef.current(sendAt, o), { scheduling: true });
+    if (!from) return;
+    const { accountId, aliasId } = from;
+
+    localStorage.setItem('mailflow_last_from_account', accountId);
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    if (!clientKeyRef.current) clientKeyRef.current = newClientKey();
+    const built = buildSendPayload(accountId, aliasId);
+    const { savedDraft, hasDraft, payload } = built;
+    const timeZone = browserTimeZone();
+    try {
+      const result = await api.scheduled.create({
+        ...payload,
+        sendAt: sendAt.toISOString(),
+        ...(timeZone ? { timeZone } : {}),
+        clientKey: clientKeyRef.current,
+        compose: composeContext(),
+        ...(hasDraft ? { draft: { uid: savedDraft.uid, folder: savedDraft.folder, accountId: savedDraft.accountId } } : {}),
+      });
+      if (!closeIfStillOpen()) return;
+      if (hasDraft) useStore.getState().invalidateReplyDrafts();
+      // The server deleted the draft, so the message comes back without one, and autosave makes
+      // a new one.
+      const restoreData = { ...buildRestoreData({ ...built, hasDraft: false }), draftWasPreExisting: false };
+      reportScheduled(result?.sendAt || sendAt, { id: result.id, restoreData });
+    } catch (err) {
+      setError(scheduleErrorText(err, t));
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+  const scheduleRef = useRef(null);
+  scheduleRef.current = handleSchedule;
+
+  // Saves the edit (PUT) under the version this composer opened, to go at `at`, or with `sendNow`
+  // to go now (the server saves and sends it in one go, with an Undo). Resolves the server's
+  // answer, or null when it did not save: a warning to answer first, a question (`retry` is how
+  // its yes carries on), or a refusal, which is shown.
+  const saveScheduled = async ({ at, sendNow = false, confirm, skipSubjectWarn, skipAttachWarn, resume, retry, scheduling = true }) => {
+    const hold = holdRef.current;
+    const from = await readyToSubmit({ skipSubjectWarn, skipAttachWarn }, resume, { scheduling });
+    if (!from) return null;
+    const { accountId, aliasId } = from;
+
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    const { payload } = buildSendPayload(accountId, aliasId);
+    const timeZone = browserTimeZone();
+    try {
+      const result = await api.scheduled.update(scheduledEdit.id, {
+        ...payload,
+        ...(sendNow ? { sendNow: true } : { sendAt: at.toISOString() }),
+        ...(timeZone ? { timeZone } : {}),
+        editToken: hold.token(),
+        version: scheduledEdit.version,
+        keepAttachments: scheduledAttachments.map(a => a.index),
+        compose: composeContext(),
+        ...(confirm ? { confirm: true } : {}),
+      });
+      hold.settle();
+      setHoldReady(false);
+      return result;
+    } catch (err) {
+      sendingRef.current = false;
+      setSending(false);
+      if (needsConfirmation(err)) {
+        setScheduleQuestion({ kind: 'confirm', code: err.code, sendNow, retry });
+        return null;
+      }
+      if (err.code === 'hold_lost') { hold.markLost(); setHoldReady(false); }
+      setError(scheduleErrorText(err, t));
+      return null;
+    }
+  };
+
+  // Update (design 2.3): saves the edit to go at `sendAt` (a new time from the menu) or at the
+  // time it had. `confirm` is the user's yes to the server's question about a message that may
+  // already have gone out, or one a restored backup paused.
+  const handleUpdate = async ({ sendAt: chosen, confirm = false, skipSubjectWarn = false, skipAttachWarn = false } = {}) => {
+    if (!holdRef.current?.isHeld()) { setError(t('compose.scheduleSend.errors.notHeld')); return; }
+    const at = chosen instanceof Date ? chosen : new Date(scheduledAt);
+    if (checkSendAt(at)) {
+      setError(t('compose.scheduleSend.errors.pickNewTime'));
+      setSendLaterView('times');
+      setSendLaterOpen(true);
+      return;
+    }
+    const result = await saveScheduled({
+      at, confirm, skipSubjectWarn, skipAttachWarn,
+      resume: o => updateRef.current({ ...o, sendAt: chosen, confirm }),
+      retry: () => updateRef.current({ sendAt: at, confirm: true, skipSubjectWarn: true, skipAttachWarn: true }),
+    });
+    if (!result || !closeIfStillOpen()) return;
+    reportScheduled(result.sendAt || at);
+  };
+  const updateRef = useRef(null);
+  updateRef.current = handleUpdate;
+
+  // Send now (design 2.4, 5.1). Unchanged (or `stored`, after Discard changes), the message is
+  // sent with this composer's hold token in one request: the server ends the hold and moves the
+  // message to 10 s from now in the same UPDATE, so it is never released and due in between, and
+  // the Undo puts back what it was before the hold. With changes, the save sends it now (PUT with
+  // sendNow), also under the hold and in one request, and its Undo puts back the same: a paused or
+  // failed message stays so, with the edit kept, and one whose time passed comes back paused. A
+  // request that fails on the way changed nothing, and the composer still holds it.
+  const handleSendNow = async ({ stored = false, confirm = false, skipSubjectWarn = false, skipAttachWarn = false } = {}) => {
+    const hold = holdRef.current;
+    if (!hold?.isHeld()) { setError(t('compose.scheduleSend.errors.notHeld')); return; }
+    if (sending || sendingRef.current) return;
+    if (stored || !isDirty()) return sendNowRef.current({ confirm });
+    const saved = await saveScheduled({
+      sendNow: true, confirm, skipSubjectWarn, skipAttachWarn, scheduling: false,
+      resume: o => sendNowStartRef.current({ ...o, confirm }),
+      retry: () => sendNowStartRef.current({ confirm: true, skipSubjectWarn: true, skipAttachWarn: true }),
+    });
+    if (!saved || !closeIfStillOpen()) return;
+    // The window is counted from the answer: the request carried the whole message, and its
+    // upload may have taken much of the 10 s that start when the server saved it.
+    reportSentNow(scheduledEdit.id, saved, Date.now());
+  };
+  const sendNowStartRef = useRef(null);
+  sendNowStartRef.current = handleSendNow;
+
+  // The toast of a Send now that went through, with its Undo for what is left of the 10 s from
+  // `started`. It runs once this composer is gone, so it uses only the store and what was captured.
+  const reportSentNow = (id, result, started) => {
+    const shownSubject = subject || t('common.noSubject');
+    const owner = composeOwner;
+    addNotification({
+      title: t('compose.undoSend.sending', { subject: shownSubject }),
+      undoMs: sendNowUndoMs(started),
+      [UNDO_FOR]: id,
+      onUndo: once(() => {
+        if (useStore.getState().user?.id !== owner) return;
+        return undoSendNow({ id, undoToken: result.undoToken, subject: shownSubject }, {
+          undo: api.scheduled.undoSendNow,
+          notify: n => useStore.getState().addNotification(n),
+          t,
+        });
+      }),
+    });
+  };
+
+  // Send now itself, with this composer's hold. A question the server asks keeps the message held
+  // (No leaves the composer as it was).
+  const sendNowFinish = async ({ confirm }) => {
+    const hold = holdRef.current;
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    const started = Date.now();
+    const id = scheduledEdit.id;
+    try {
+      const result = await api.scheduled.sendNow(id, confirm, hold.token());
+      hold.settle();
+      setHoldReady(false);
+      if (!closeIfStillOpen()) return;
+      reportSentNow(id, result, started);
+    } catch (err) {
+      sendingRef.current = false;
+      setSending(false);
+      if (needsConfirmation(err)) {
+        setScheduleQuestion({ kind: 'confirm', code: err.code, sendNow: true, retry: () => sendNowRef.current({ confirm: true }) });
+        return;
+      }
+      if (err.code === 'hold_lost') { hold.markLost(); setHoldReady(false); }
+      setError(scheduleErrorText(err, t));
+    }
+  };
+  const sendNowRef = useRef(null);
+  sendNowRef.current = sendNowFinish;
+
+  // Unschedule (design 2.4): back to Drafts as an ordinary draft. The server deletes the scheduled
+  // copy only once the draft is stored, so there is always one. Drafts carry no attachments, so a
+  // message with any asks first.
+  const handleUnschedule = async ({ skipAttachWarn = false } = {}) => {
+    const hold = holdRef.current;
+    if (!hold?.isHeld()) { setError(t('compose.scheduleSend.errors.notHeld')); return; }
+    if (sending || sendingRef.current) return;
+    if (!skipAttachWarn && (attachments.length || fwdAttachments.length || scheduledAttachments.length)) {
+      setScheduleQuestion({ kind: 'unscheduleAttachments' });
+      return;
+    }
+    const { accountId, aliasId } = resolveFrom(fromValue);
+    if (!accountId) { setError(t('compose.selectAccount')); return; }
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    try {
+      const result = await api.saveDraft({
+        accountId,
+        ...(aliasId ? { aliasId } : {}),
+        ...draftFields(snapshotRef.current()),
+        fromScheduled: { id: scheduledEdit.id, editToken: hold.token() },
+      });
+      hold.settle();
+      if (!closeIfStillOpen()) return;
+      useStore.getState().invalidateReplyDrafts();
+      if (result?.scheduledRemoved === false) {
+        addNotification({ type: 'error', title: subject || t('common.noSubject'), body: t('compose.scheduleSend.edit.unscheduleKept'), allowWrap: true, persistent: true });
+      } else {
+        addNotification({ title: t('compose.scheduleSend.edit.unscheduled'), body: subject || t('common.noSubject') });
+      }
+    } catch (err) {
+      setError(err.message);
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  // Whether releasing the message now would send it at once: it was scheduled when the hold was
+  // taken, and its time has passed since.
+  const dueWhileHeldRef = useRef(null);
+  dueWhileHeldRef.current = () => Boolean(holdRef.current?.isHeld() && statusBeforeRef.current === 'scheduled'
+    && scheduledAt && new Date(scheduledAt).getTime() <= Date.now());
+
+  // Edit mode: take the hold, keep it while the composer is open, and hand the message back when
+  // it closes without saving (unmount) or the page goes away. Started after the commit, so a mount
+  // React throws away at once (StrictMode) never sends a request.
+  useEffect(() => {
+    if (!scheduledEdit) return undefined;
+    let live = true;
+    const hold = createEditHold(scheduledEdit, {
+      api: api.scheduled,
+      onLost: (err) => { if (!live) return; setHoldReady(false); setError(scheduleErrorText(err, t)); },
+      isDue: () => Boolean(scheduledEdit.sendAt) && new Date(scheduledEdit.sendAt).getTime() <= Date.now() + DUE_MARGIN_MS,
+    });
+    holdRef.current = hold;
+    const starting = setTimeout(async () => {
+      const r = await hold.start();
+      if (!live) return;
+      if (r.ok) {
+        statusBeforeRef.current = r.statusBefore;
+        setHoldReady(true);
+      } else if (!r.closed) {
+        setError(scheduleErrorText(r.error, t));
+        // Open in another window (a stale tab, another device): the user may edit it here instead.
+        if (r.error?.code === 'held_elsewhere') setScheduleQuestion({ kind: 'heldElsewhere' });
+      }
+    }, 0);
+    // A scheduled message that fell due while open would go out the moment it is released, so a
+    // tab that goes away (or a composer replaced) does not release it: the server pauses it when
+    // the lease lapses (edit_abandoned), and it is never sent without the user confirming it
+    // (design 2.3). Closing asks first, and Keep paused releases it paused.
+    const leave = (options) => { if (dueWhileHeldRef.current()) hold.settle(); else hold.release(options); };
+    const onPageHide = () => leave({ unloading: true });
+    window.addEventListener('pagehide', onPageHide);
+    // A change to this message elsewhere (another window took it over, deleted or sent it), or the
+    // page seen again after a while away, is checked at once rather than at the next renewal.
+    const onChanged = (e) => { if (e.detail?.id === scheduledEdit.id) hold.check(); };
+    const onVisible = () => { if (document.visibilityState === 'visible') hold.check(); };
+    window.addEventListener('mailflow:scheduled_changed', onChanged);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      live = false;
+      clearTimeout(starting);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('mailflow:scheduled_changed', onChanged);
+      document.removeEventListener('visibilitychange', onVisible);
+      leave();
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- one hold per mounted composer
 
   const snapshotRef = useRef(null);
   const saveRef = useRef(null);
@@ -1256,13 +1686,32 @@ export default function ComposeModal() {
     editedSignature: !signatureEnabled ? '' : plaintextEmail ? plainSig : signatureContentRef.current,
     attachments: attachments.map(a => a.name),
     forwardedAttachments: fwdAttachments.map(a => `${a.messageId}:${a.part}`),
+    scheduledAttachments: scheduledAttachments.map(a => a.index),
+    // A scheduled message keeps its priority, so changing only that is an edit to save. Drafts do
+    // not store one, so for them it would only cost a save.
+    ...(scheduledEdit ? { priority } : {}),
   });
   unsupportedRef.current = () => sendingRef.current || attachments.length > 0 || fwdAttachments.length > 0
     || Boolean(composeData?.unresolvedExternalAttachments);
   switchBlockRef.current = () => attachments.length > 0
     || (fwdAttachments.length > 0 && !composeData?.externalAttachments?.length);
+  // A snapshot's fields as /draft takes them.
+  const draftFields = value => ({
+    to: value.to, cc: value.cc, bcc: value.bcc, subject: value.subject,
+    // Images shown through MailFlow's proxy are saved as the email's own references.
+    body: value.bodyIsHtml ? unproxyImages(value.body) : value.body, bodyIsHtml: value.bodyIsHtml,
+    ...(composeData?.inReplyTo ? { inReplyTo: composeData.inReplyTo } : {}),
+    ...(composeData?.references ? { references: composeData.references } : {}),
+    ...(value.quotedBody ? { quotedBody: value.quotedBody } : {}),
+    ...(value.bodyIsHtml && value.quotedBodyHtml ? { quotedBodyHtml: unproxyImages(value.quotedBodyHtml) } : {}),
+    ...(value.editedSignature || fromSignature != null || composeData?.signature !== undefined
+      ? { editedSignature: value.bodyIsHtml ? unproxyImages(value.editedSignature) : value.editedSignature } : {}),
+  });
   saveRef.current = async value => {
     if (useStore.getState().user?.id !== composeOwner) return false;
+    // A scheduled message being edited is never copied to Drafts (design 2.3); Unschedule is the
+    // one way there.
+    if (scheduledEdit) return false;
     if (discardedRef.current) return false;
     const { accountId, aliasId } = resolveFrom(value.fromValue || fromValue);
     if (unsupportedSenderRef.current) { setError(t("compose.unsupportedDraftFrom", { defaultValue: "Choose a configured sender before saving or sending this draft.", email: composeData?.unsupportedFrom })); return false; }
@@ -1275,15 +1724,7 @@ export default function ComposeModal() {
         accountId,
         includeIdentity: true,
         ...(aliasId ? { aliasId } : {}),
-        to: value.to, cc: value.cc, bcc: value.bcc, subject: value.subject,
-        // Images shown through MailFlow's proxy are saved as the email's own references.
-        body: value.bodyIsHtml ? unproxyImages(value.body) : value.body, bodyIsHtml: value.bodyIsHtml,
-        ...(composeData?.inReplyTo ? { inReplyTo: composeData.inReplyTo } : {}),
-        ...(composeData?.references ? { references: composeData.references } : {}),
-        ...(value.quotedBody ? { quotedBody: value.quotedBody } : {}),
-        ...(value.bodyIsHtml && value.quotedBodyHtml ? { quotedBodyHtml: unproxyImages(value.quotedBodyHtml) } : {}),
-        ...(value.editedSignature || fromSignature != null || composeData?.signature !== undefined
-          ? { editedSignature: value.bodyIsHtml ? unproxyImages(value.editedSignature) : value.editedSignature } : {}),
+        ...draftFields(value),
         ...(pointer.uid != null && pointer.folder != null ? { existingUid: pointer.uid, existingFolder: pointer.folder, existingAccountId: pointer.accountId } : {}),
       });
       if (useStore.getState().user?.id !== composeOwner) return false;
@@ -1314,6 +1755,10 @@ export default function ComposeModal() {
     composeSwitchRef.current.markSaved(initialSavedSnapshotRef.current);
     const prepare = async ({ onDraftSaved } = {}) => {
       if (sendingRef.current || sendWaitingRef.current) return false;
+      if (scheduledEdit && composeSwitchRef.current.isDirty()) {
+        setError(t('compose.scheduleSend.edit.switchBlocked'));
+        return false;
+      }
       // Uploaded files and ordinary forwarded files live only in this composer, even
       // after a text-only draft save. An external saved draft can be left untouched.
       if (switchBlockRef.current()) {
@@ -1364,6 +1809,7 @@ export default function ComposeModal() {
   }, [editor, plaintextEmail]);
 
   const doSaveDraft = async ({ closeAfter = false, silent = false } = {}) => {
+    if (scheduledEdit) return false;
     if (unsupportedSenderRef.current) { if (!silent) setError(t('compose.unsupportedDraftFrom', { defaultValue: 'Choose a configured sender before saving or sending this draft.' })); return false; }
     if (composeData?.unresolvedExternalAttachments
       || (composeData?.externalAttachments?.length && fwdAttachments.length)) {
@@ -1494,7 +1940,61 @@ export default function ComposeModal() {
     doSaveDraft({ closeAfter });
   };
 
+  // Keep paused: the message is released paused (pause_reason 'user'), so it does not go out the
+  // moment it is handed back, and goes on with Resume in the Scheduled view.
+  const keepPaused = async () => {
+    const hold = holdRef.current;
+    // A second click while the release is out is not a lost hold.
+    if (sending || sendingRef.current) return;
+    if (!hold?.isHeld()) { closeCompose(); return; }
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      await hold.handBack({ keepPaused: true });
+    } catch (err) {
+      sendingRef.current = false;
+      setSending(false);
+      // Still held (a failed request) it can be tried again; a hold the server says is gone has
+      // nothing left to release.
+      if (!hold.isHeld()) setHoldReady(false);
+      setError(scheduleErrorText(err, t));
+      return;
+    }
+    setHoldReady(false);
+    if (!closeIfStillOpen()) return;
+    addNotification({ title: t('compose.scheduleSend.edit.keptPaused'), body: subject || t('common.noSubject'), onAction: () => openScheduledView(useStore) });
+  };
+
+  // "Edit here instead": takes the hold from the window that has it. That one finds out at its
+  // next renewal or save (hold_lost), keeping its text to copy.
+  const takeOver = async () => {
+    const hold = holdRef.current;
+    if (!hold) return;
+    setError('');
+    const r = await hold.start({ takeover: true });
+    if (r.ok) {
+      statusBeforeRef.current = r.statusBefore;
+      setHoldReady(true);
+    } else if (!r.closed) {
+      setError(scheduleErrorText(r.error, t));
+    }
+  };
+
+  // Closing a scheduled message without saving. One that fell due while open asks first (design
+  // 2.3): Send now, Pick a new time, or Keep paused. `discarded` drops Pick a new time, which would
+  // save the edits just discarded.
+  const closeScheduled = ({ discarded = false } = {}) => {
+    if (dueWhileHeldRef.current()) setScheduleQuestion({ kind: 'due', discarded });
+    else closeCompose();
+  };
+
   const handleClose = () => {
+    // A scheduled message: closing releases it (the hold effect), after asking about changes.
+    if (scheduledEdit) {
+      if (isDirty()) setScheduleQuestion({ kind: 'closeEdit' });
+      else closeScheduled();
+      return;
+    }
     setCloseDialogMode('close');
     if (isDirty() || switchBlockRef.current()) {
       setShowCloseDialog(true);
@@ -1616,6 +2116,9 @@ export default function ComposeModal() {
       <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a1 1 0 011-1h4a1 1 0 011 1v2"/>
     </svg>
   );
+  // The phone header's discard and priority buttons: 27 px wide, their icon and padding, and as
+  // tall as the header's touch targets.
+  const headerIconSize = { minHeight: 44, flexShrink: 0 };
   const sendSpinner = (
     <div style={{
       width: 14, height: 14, borderRadius: '50%',
@@ -1629,6 +2132,119 @@ export default function ComposeModal() {
       <polygon points="22 2 15 22 11 13 2 9 22 2"/>
     </svg>
   );
+
+  // Send later and Update: what can go now, and what scheduling shows over the composer.
+  const noRecipients = toChips.length === 0 && !toInput.trim();
+  const sendDisabled = sending || noRecipients || Boolean(scheduledEdit && !holdReady);
+  const sendLabel = scheduledEdit ? t('compose.scheduleSend.edit.update') : t('compose.send');
+  const closeQuestion = () => setScheduleQuestion(null);
+  // The server's question about a message that may already have gone out (confirm_uncertain) or
+  // one a restored backup paused (confirm_restored), in the words of what the user was doing:
+  // sending it now, or scheduling it again (Update).
+  const confirmQuestion = (() => {
+    if (scheduleQuestion?.kind !== 'confirm') return null;
+    const uncertain = scheduleQuestion.code === 'confirm_uncertain';
+    return {
+      title: scheduleQuestion.sendNow
+        ? t(uncertain ? 'scheduled.confirm.uncertainTitle' : 'scheduled.confirm.restoredTitle')
+        : t('compose.scheduleSend.confirm.title'),
+      body: t(uncertain ? 'scheduled.confirm.uncertainBody' : 'scheduled.confirm.restoredBody'),
+      go: scheduleQuestion.sendNow
+        ? t(uncertain ? 'scheduled.actions.sendAnyway' : 'scheduled.confirm.restoredGo')
+        : t('compose.scheduleSend.confirm.go'),
+    };
+  })();
+  const sendLaterDue = scheduleQuestion?.kind === 'due' ? (
+    <ComposeQuestion
+      mobile={isMobile}
+      title={t('compose.scheduleSend.edit.dueTitle', { when: formatSendAt(scheduledAt) })}
+      body={t('compose.scheduleSend.edit.dueBody')}
+      onCancel={closeQuestion}
+      actions={[
+        { label: t('compose.scheduleSend.edit.sendNow'), kind: 'primary', onClick: () => { const { discarded } = scheduleQuestion; closeQuestion(); handleSendNow({ stored: discarded }); } },
+        ...(scheduleQuestion.discarded ? [] : [{
+          label: t('compose.scheduleSend.edit.pickNewTime'), kind: 'plain',
+          onClick: () => { closeQuestion(); setSendLaterView('times'); setSendLaterOpen(true); },
+        }]),
+        { label: t('compose.scheduleSend.edit.keepPaused'), kind: 'plain', focus: true, onClick: () => { closeQuestion(); keepPaused(); } },
+      ]}
+    />
+  ) : null;
+  const scheduleOverlays = (
+    <>
+      {isMobile && sendLaterOpen && (
+        <SendLaterSheet
+          onClose={() => setSendLaterOpen(false)}
+          onPick={at => handleSchedule(at)}
+          editing={Boolean(scheduledEdit)}
+          onUnschedule={() => handleUnschedule()}
+          onSendNow={() => handleSendNow()}
+          initialView={sendLaterView}
+          returnFocusRef={sendLaterBtnRef}
+          busy={sending}
+        />
+      )}
+      {scheduleQuestion?.kind === 'confirm' && (
+        <ComposeQuestion
+          mobile={isMobile}
+          title={confirmQuestion.title}
+          body={confirmQuestion.body}
+          onCancel={closeQuestion}
+          actions={[
+            { label: confirmQuestion.go, kind: 'primary', onClick: () => { const { retry } = scheduleQuestion; closeQuestion(); retry(); } },
+            { label: t('common.cancel'), kind: 'plain', focus: true, onClick: closeQuestion },
+          ]}
+        />
+      )}
+      {scheduleQuestion?.kind === 'unscheduleAttachments' && (
+        <ComposeQuestion
+          mobile={isMobile}
+          title={t('compose.scheduleSend.edit.unscheduleTitle')}
+          body={t('compose.draftHasAttachments')}
+          onCancel={closeQuestion}
+          actions={[
+            { label: t('compose.scheduleSend.edit.unscheduleGo'), kind: 'primary', onClick: () => { closeQuestion(); handleUnschedule({ skipAttachWarn: true }); } },
+            { label: t('compose.closeDraft.keepEditing'), kind: 'plain', focus: true, onClick: closeQuestion },
+          ]}
+        />
+      )}
+      {sendLaterDue}
+      {scheduleQuestion?.kind === 'heldElsewhere' && (
+        <ComposeQuestion
+          mobile={isMobile}
+          title={t('compose.scheduleSend.errors.heldElsewhere')}
+          body={t('compose.scheduleSend.edit.heldElsewhereBody')}
+          onCancel={closeQuestion}
+          actions={[
+            { label: t('compose.scheduleSend.edit.takeOver'), kind: 'primary', onClick: () => { closeQuestion(); takeOver(); } },
+            { label: t('compose.scheduleSend.edit.close'), kind: 'plain', onClick: () => { closeQuestion(); closeCompose(); } },
+          ]}
+        />
+      )}
+      {scheduleQuestion?.kind === 'closeEdit' && (
+        <ComposeQuestion
+          mobile={isMobile}
+          title={t('compose.scheduleSend.edit.closeTitle')}
+          onCancel={closeQuestion}
+          actions={[
+            { label: t('compose.scheduleSend.edit.saveChanges'), kind: 'primary', onClick: () => { closeQuestion(); handleUpdate(); } },
+            { label: t('compose.scheduleSend.edit.discardChanges'), kind: 'danger', onClick: () => { closeQuestion(); closeScheduled({ discarded: true }); } },
+            { label: t('compose.closeDraft.keepEditing'), kind: 'plain', onClick: closeQuestion },
+          ]}
+        />
+      )}
+    </>
+  );
+  const scheduledStrip = scheduledEdit && scheduledAt ? (
+    <ScheduledStrip sendAt={scheduledAt} mobile={isMobile} onChange={() => { setSendLaterView('times'); setSendLaterOpen(true); }} />
+  ) : null;
+  const scheduledChips = scheduledAttachments.length > 0 ? (
+    <AttachmentChips
+      attachments={scheduledAttachments.map(a => ({ name: a.filename, size: a.size }))}
+      onRemove={i => setScheduledAttachments(prev => prev.filter((_, j) => j !== i))}
+      mobile={isMobile}
+    />
+  ) : null;
 
   // ── Mobile full-screen compose ──────────────────────────────────────────────
   if (isMobile) {
@@ -1698,6 +2314,7 @@ export default function ComposeModal() {
         }}>
           <button
             onClick={() => {
+              if (scheduledEdit) { handleClose(); return; }
               if (isDirty() || switchBlockRef.current() || (draftUid != null && draftWasPreExisting.current)) {
                 setCloseDialogMode('close');
                 setShowDiscardSheet(true);
@@ -1708,40 +2325,55 @@ export default function ComposeModal() {
             style={{
               background: 'none', border: 'none',
               color: 'var(--accent)', fontSize: 16,
-              cursor: 'pointer', padding: '4px 0', minWidth: 60,
+              cursor: 'pointer', padding: '4px 0', minWidth: 0,
               WebkitTapHighlightColor: 'transparent',
+              // Gives way only once nothing else can (see below), with an ellipsis.
+              flexShrink: 0.01, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
             }}
           >
             {t('common.cancel')}
           </button>
-          <span style={{
-            flex: 1, textAlign: 'center',
-            fontSize: 16, fontWeight: 600, color: 'var(--text-primary)',
-          }}>
-            {modeLabel}
+          {/* A narrow phone at a larger font size (MailApp scales the layout) has no room for
+              everything: the title gives way first, then the icon buttons down to 28 px, then
+              Cancel. The group's own minimum is its buttons' minimums and Send's label, so Send
+              never leaves the screen. Too narrow to say more than a letter, the title is hidden
+              (compose-phone-title in index.css), though still read out, rather than cut to "N…". */}
+          <span className="compose-phone-title" style={{ flex: 1, minWidth: 0, padding: '0 6px' }}>
+            <span style={{
+              display: 'block', textAlign: 'center',
+              fontSize: 16, fontWeight: 600, color: 'var(--text-primary)',
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            }}>
+              {modeLabel}
+            </span>
           </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 60, justifyContent: 'flex-end' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 2, justifyContent: 'flex-end' }}>
+            {!scheduledEdit && (
             <button
               onClick={() => requestDiscard(true)}
               disabled={discarding}
               aria-label={t('compose.discard')}
               title={t('compose.discard')}
               style={{
-                background: 'none', border: 'none', padding: '4px 8px',
-                cursor: discarding ? 'default' : 'pointer', display: 'flex', alignItems: 'center',
+                background: 'none', border: 'none', padding: '4px 6px',
+                cursor: discarding ? 'default' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
                 color: 'var(--text-tertiary)',
                 WebkitTapHighlightColor: 'transparent',
+                ...headerIconSize,
               }}
             >
               {trashIcon}
             </button>
+            )}
             <button
               onClick={() => setShowPrioritySheet(true)}
+              aria-label={t('compose.priority')}
               style={{
-                background: 'none', border: 'none', padding: '4px 8px',
-                cursor: 'pointer', display: 'flex', alignItems: 'center',
+                background: 'none', border: 'none', padding: '4px 6px',
+                cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
                 color: priority === 'high' ? 'var(--red)' : priority === 'low' ? '#4dabf7' : 'var(--text-tertiary)',
                 WebkitTapHighlightColor: 'transparent',
+                ...headerIconSize,
               }}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
@@ -1750,22 +2382,44 @@ export default function ComposeModal() {
               </svg>
             </button>
             <button
-              onClick={handleSend}
-              disabled={sending || (toChips.length === 0 && !toInput.trim())}
+              ref={sendLaterBtnRef}
+              type="button"
+              onClick={() => { setSendLaterView('root'); setSendLaterOpen(true); }}
+              disabled={sendDisabled}
+              aria-label={scheduledEdit ? t('compose.scheduleSend.edit.options') : t('compose.scheduleSend.title')}
+              aria-haspopup="dialog"
+              aria-expanded={sendLaterOpen}
+              data-send-later=""
+              style={{
+                // A basis, not a width: a set width would count in full in the group's minimum.
+                background: 'none', border: 'none', padding: 0, flex: '0 1 44px', height: 44, minWidth: 28,
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                color: sendDisabled ? 'var(--text-tertiary)' : 'var(--accent)',
+                cursor: sendDisabled ? 'default' : 'pointer',
+                WebkitTapHighlightColor: 'transparent',
+              }}
+            >
+              <SendLaterIcon size={20} />
+            </button>
+            <button
+              onClick={() => handleSend()}
+              disabled={sendDisabled}
               style={{
                 background: 'none', border: 'none',
-                color: sending || (toChips.length === 0 && !toInput.trim()) ? 'var(--text-tertiary)' : 'var(--accent)',
+                color: sendDisabled ? 'var(--text-tertiary)' : 'var(--accent)',
                 fontSize: 16, fontWeight: 600,
-                cursor: sending || (toChips.length === 0 && !toInput.trim()) ? 'default' : 'pointer',
-                padding: '4px 0',
+                cursor: sendDisabled ? 'default' : 'pointer',
+                padding: '4px 0', minHeight: 44, flexShrink: 0, whiteSpace: 'nowrap',
                 WebkitTapHighlightColor: 'transparent',
                 transition: 'color 0.15s',
               }}
             >
-              {sending ? sendSpinner : t('compose.send')}
+              {sending ? sendSpinner : sendLabel}
             </button>
           </div>
         </div>
+
+        {scheduledStrip}
 
         {/* Reply/Reply All toggle */}
         {isReply && (
@@ -1877,6 +2531,7 @@ export default function ComposeModal() {
                 chips={ccChips} onChipsChange={setCcChips}
                 value={ccInput} onChange={setCcInput}
                 placeholder={t('compose.ccPh')}
+                inputRef={ccInputRef}
                 inputStyle={mobileInputStyle}
                 getSuggestions={getSuggestions}
                 containerStyle={{ padding: 0 }}
@@ -1892,6 +2547,7 @@ export default function ComposeModal() {
                 chips={bccChips} onChipsChange={setBccChips}
                 value={bccInput} onChange={setBccInput}
                 placeholder={t('compose.bccPh')}
+                inputRef={bccInputRef}
                 inputStyle={mobileInputStyle}
                 getSuggestions={getSuggestions}
                 containerStyle={{ padding: 0 }}
@@ -1952,7 +2608,7 @@ export default function ComposeModal() {
                 }}
                 isMobile
                 aiEnabled={!htmlMode && aiStatus?.enabled && aiStatus?.features?.compose}
-                aiReplyEnabled={isReply}
+                aiReplyEnabled={aiReplyEnabled}
                 onAiAction={handleAiAction}
                 aiPanelOpen={!!aiPanel}
               />
@@ -2034,6 +2690,7 @@ export default function ComposeModal() {
           {attachments.length > 0 && (
             <AttachmentChips attachments={attachments} onRemove={i => setAttachments(prev => prev.filter((_, j) => j !== i))} mobile />
           )}
+          {scheduledChips}
 
           {/* Error */}
           {error && (
@@ -2063,7 +2720,7 @@ export default function ComposeModal() {
           }}>
             {!showCc && (
               <button
-                onClick={() => { setShowCc(true); setShowCcBccMenu(false); setCcBccMenuPos(null); }}
+                onClick={() => { setShowCcBccMenu(false); setCcBccMenuPos(null); openCc(); }}
                 style={{ width: '100%', padding: '13px 18px', textAlign: 'left', background: 'none', border: 'none', color: 'var(--text-primary)', fontSize: 15, cursor: 'pointer', borderBottom: !showBcc ? '1px solid var(--border-subtle)' : 'none', WebkitTapHighlightColor: 'transparent' }}
               >
                 {t('compose.cc')}
@@ -2071,7 +2728,7 @@ export default function ComposeModal() {
             )}
             {!showBcc && (
               <button
-                onClick={() => { setShowBcc(true); setShowCcBccMenu(false); setCcBccMenuPos(null); }}
+                onClick={() => { setShowCcBccMenu(false); setCcBccMenuPos(null); openBcc(); }}
                 style={{ width: '100%', padding: '13px 18px', textAlign: 'left', background: 'none', border: 'none', color: 'var(--text-primary)', fontSize: 15, cursor: 'pointer', WebkitTapHighlightColor: 'transparent' }}
               >
                 {t('compose.bcc')}
@@ -2172,10 +2829,10 @@ export default function ComposeModal() {
               {t('compose.emptySubject.title')}
             </div>
             <button
-              onClick={() => { setShowEmptySubjectWarn(false); handleSend({ skipSubjectWarn: true }); }}
+              onClick={() => { setShowEmptySubjectWarn(false); continueAfterWarning({ skipSubjectWarn: true }); }}
               style={{ width: '100%', padding: '16px 20px', textAlign: 'left', background: 'none', border: 'none', color: 'var(--accent)', fontSize: 16, fontWeight: 500, cursor: 'pointer', borderBottom: '1px solid var(--border-subtle)', WebkitTapHighlightColor: 'transparent' }}
             >
-              {t('compose.emptySubject.sendAnyway')}
+              {warnSchedules ? t('compose.scheduleSend.scheduleAnyway') : t('compose.emptySubject.sendAnyway')}
             </button>
             <button
               onClick={() => setShowEmptySubjectWarn(false)}
@@ -2209,10 +2866,10 @@ export default function ComposeModal() {
               {t('compose.forgottenAttachment.body')}
             </div>
             <button
-              onClick={() => { setShowForgottenAttachWarn(false); handleSend({ skipSubjectWarn: true, skipAttachWarn: true }); }}
+              onClick={() => { setShowForgottenAttachWarn(false); continueAfterWarning({ skipSubjectWarn: true, skipAttachWarn: true }); }}
               style={{ width: '100%', padding: '16px 20px', textAlign: 'left', background: 'none', border: 'none', color: 'var(--accent)', fontSize: 16, fontWeight: 500, cursor: 'pointer', borderBottom: '1px solid var(--border-subtle)', WebkitTapHighlightColor: 'transparent' }}
             >
-              {t('compose.forgottenAttachment.sendAnyway')}
+              {warnSchedules ? t('compose.scheduleSend.scheduleAnyway') : t('compose.forgottenAttachment.sendAnyway')}
             </button>
             <button
               onClick={() => setShowForgottenAttachWarn(false)}
@@ -2252,6 +2909,7 @@ export default function ComposeModal() {
           </div>
         </>
       )}
+      {scheduleOverlays}
       </>
     );
   }
@@ -2442,6 +3100,8 @@ export default function ComposeModal() {
         </div>
       </div>
 
+      {scheduledStrip}
+
       {/* Fields — fixed height, not scrollable so toolbar dropdowns aren't clipped */}
       <div style={{ flexShrink: 0 }}>
         {/* From */}
@@ -2493,12 +3153,12 @@ export default function ComposeModal() {
           {(!showCc || !showBcc) && (
             <div className="compose-ccbcc-quickadd" style={{ display: 'flex', flexShrink: 0 }}>
               {!showCc && (
-                <button onClick={() => setShowCc(true)} style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 11, padding: '9px 0 4px 6px' }}>
+                <button onClick={openCc} style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 11, padding: '9px 0 4px 6px' }}>
                   {t('compose.cc')}
                 </button>
               )}
               {!showBcc && (
-                <button onClick={() => setShowBcc(true)} style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 11, padding: '9px 0 4px 6px' }}>
+                <button onClick={openBcc} style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 11, padding: '9px 0 4px 6px' }}>
                   {t('compose.bcc')}
                 </button>
               )}
@@ -2514,6 +3174,7 @@ export default function ComposeModal() {
               chips={ccChips} onChipsChange={setCcChips}
               value={ccInput} onChange={setCcInput}
               placeholder={t('compose.ccPh')}
+              inputRef={ccInputRef}
               inputStyle={{ ...inputStyle, borderBottom: 'none', padding: '6px 4px' }}
               getSuggestions={getSuggestions}
             />
@@ -2528,6 +3189,7 @@ export default function ComposeModal() {
               chips={bccChips} onChipsChange={setBccChips}
               value={bccInput} onChange={setBccInput}
               placeholder={t('compose.bccPh')}
+              inputRef={bccInputRef}
               inputStyle={{ ...inputStyle, borderBottom: 'none', padding: '6px 4px' }}
               getSuggestions={getSuggestions}
             />
@@ -2554,7 +3216,7 @@ export default function ComposeModal() {
           else { editor?.commands.setContent(htmlSource, false); setHtmlMode(false); }
         }}
         aiEnabled={!htmlMode && aiStatus?.enabled && aiStatus?.features?.compose}
-        aiReplyEnabled={isReply}
+        aiReplyEnabled={aiReplyEnabled}
         onAiAction={handleAiAction}
         aiPanelOpen={!!aiPanel}
       />}
@@ -2573,6 +3235,7 @@ export default function ComposeModal() {
       {attachments.length > 0 && (
         <AttachmentChips attachments={attachments} onRemove={i => setAttachments(prev => prev.filter((_, j) => j !== i))} />
       )}
+      {scheduledChips}
 
       {/* Scrollable body area */}
       <div style={{ flex: 1, overflow: 'auto', minHeight: 0 }}>
@@ -2665,23 +3328,61 @@ export default function ComposeModal() {
         padding: '10px 14px', borderTop: '1px solid var(--border-subtle)',
         display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0,
       }}>
-        <button
-          onClick={handleSend}
-          disabled={sending || (toChips.length === 0 && !toInput.trim())}
-          title={sending ? undefined : t('compose.sendTooltip')}
-          style={{
-            padding: '8px 20px', background: 'var(--accent)',
-            border: 'none', borderRadius: 7, color: 'var(--accent-text)',
-            fontSize: 13, fontWeight: 500,
-            cursor: sending || (toChips.length === 0 && !toInput.trim()) ? 'not-allowed' : 'pointer',
-            opacity: sending || (toChips.length === 0 && !toInput.trim()) ? 0.6 : 1,
-            display: 'flex', alignItems: 'center', gap: 6,
-            transition: 'opacity 0.15s',
-          }}
-        >
-          {sending ? sendSpinner : sendIcon}
-          {sending ? t('compose.sending') : t('compose.send')}
-        </button>
+        {/* Split Send button: the chevron opens Send later (design 5.1, 5.4). */}
+        <div style={{ position: 'relative', display: 'flex', flexShrink: 0 }}>
+          <button
+            onClick={() => handleSend()}
+            disabled={sendDisabled}
+            title={sending ? undefined : scheduledEdit ? undefined : t('compose.sendTooltip')}
+            style={{
+              padding: '8px 16px 8px 20px', background: 'var(--accent)',
+              border: 'none', borderRadius: '7px 0 0 7px', color: 'var(--accent-text)',
+              fontSize: 13, fontWeight: 500,
+              cursor: sendDisabled ? 'not-allowed' : 'pointer',
+              opacity: sendDisabled ? 0.6 : 1,
+              display: 'flex', alignItems: 'center', gap: 6,
+              transition: 'opacity 0.15s',
+            }}
+          >
+            {sending ? sendSpinner : sendIcon}
+            {sending ? (scheduledEdit ? t('compose.scheduleSend.edit.updating') : t('compose.sending')) : sendLabel}
+          </button>
+          <button
+            ref={sendLaterBtnRef}
+            type="button"
+            onClick={() => { setSendLaterView('root'); setSendLaterOpen(open => !open); }}
+            disabled={sendDisabled}
+            aria-label={scheduledEdit ? t('compose.scheduleSend.edit.options') : t('compose.scheduleSend.title')}
+            title={scheduledEdit ? t('compose.scheduleSend.edit.options') : t('compose.scheduleSend.tooltip')}
+            aria-haspopup="menu"
+            aria-expanded={sendLaterOpen}
+            data-send-later=""
+            style={{
+              padding: '8px 8px', background: 'var(--accent)',
+              border: 'none', borderLeft: '1px solid rgba(255,255,255,0.28)', borderRadius: '0 7px 7px 0',
+              color: 'var(--accent-text)', display: 'flex', alignItems: 'center',
+              cursor: sendDisabled ? 'not-allowed' : 'pointer',
+              opacity: sendDisabled ? 0.6 : 1,
+              transition: 'opacity 0.15s',
+            }}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+          </button>
+          {sendLaterOpen && (
+            <SendLaterMenu
+              triggerRef={sendLaterBtnRef}
+              onClose={() => setSendLaterOpen(false)}
+              onPick={at => handleSchedule(at)}
+              editing={Boolean(scheduledEdit)}
+              onUnschedule={() => handleUnschedule()}
+              onSendNow={() => handleSendNow()}
+              initialView={sendLaterView}
+              busy={sending}
+            />
+          )}
+        </div>
 
         {plaintextEmail && (
           <button
@@ -2719,22 +3420,26 @@ export default function ComposeModal() {
           <option value="low">{t('compose.priorityLow')}</option>
         </select>
 
-        <button
-          onClick={() => handleSaveDraft()}
-          disabled={savingDraft}
-          style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: savingDraft ? 'default' : 'pointer', fontSize: 12, padding: '4px 8px' }}
-        >
-          {savingDraft ? t('compose.savingDraft') : t('compose.saveDraft')}
-        </button>
-        <button
-          onClick={() => requestDiscard(false)}
-          disabled={discarding}
-          aria-label={t('compose.discard')}
-          title={t('compose.discard')}
-          style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: discarding ? 'default' : 'pointer', padding: '4px 6px', display: 'flex', alignItems: 'center' }}
-        >
-          {trashIcon}
-        </button>
+        {!scheduledEdit && (
+          <>
+            <button
+              onClick={() => handleSaveDraft()}
+              disabled={savingDraft}
+              style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: savingDraft ? 'default' : 'pointer', fontSize: 12, padding: '4px 8px' }}
+            >
+              {savingDraft ? t('compose.savingDraft') : t('compose.saveDraft')}
+            </button>
+            <button
+              onClick={() => requestDiscard(false)}
+              disabled={discarding}
+              aria-label={t('compose.discard')}
+              title={t('compose.discard')}
+              style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: discarding ? 'default' : 'pointer', padding: '4px 6px', display: 'flex', alignItems: 'center' }}
+            >
+              {trashIcon}
+            </button>
+          </>
+        )}
       </div>
 
       {!maximized && (
@@ -2777,10 +3482,10 @@ export default function ComposeModal() {
               {t('compose.emptySubject.cancel')}
             </button>
             <button
-              onClick={() => { setShowEmptySubjectWarn(false); handleSend({ skipSubjectWarn: true }); }}
+              onClick={() => { setShowEmptySubjectWarn(false); continueAfterWarning({ skipSubjectWarn: true }); }}
               style={{ padding: '7px 14px', background: 'var(--accent)', border: 'none', borderRadius: 6, color: 'var(--accent-text)', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}
             >
-              {t('compose.emptySubject.sendAnyway')}
+              {warnSchedules ? t('compose.scheduleSend.scheduleAnyway') : t('compose.emptySubject.sendAnyway')}
             </button>
           </div>
         </div>
@@ -2814,10 +3519,10 @@ export default function ComposeModal() {
               {t('compose.forgottenAttachment.cancel')}
             </button>
             <button
-              onClick={() => { setShowForgottenAttachWarn(false); handleSend({ skipSubjectWarn: true, skipAttachWarn: true }); }}
+              onClick={() => { setShowForgottenAttachWarn(false); continueAfterWarning({ skipSubjectWarn: true, skipAttachWarn: true }); }}
               style={{ padding: '7px 14px', background: 'var(--accent)', border: 'none', borderRadius: 6, color: 'var(--accent-text)', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}
             >
-              {t('compose.forgottenAttachment.sendAnyway')}
+              {warnSchedules ? t('compose.scheduleSend.scheduleAnyway') : t('compose.forgottenAttachment.sendAnyway')}
             </button>
           </div>
         </div>
@@ -2894,6 +3599,7 @@ export default function ComposeModal() {
         </div>
       </>
     )}
+    {scheduleOverlays}
     </>
   );
 }
@@ -3072,8 +3778,8 @@ function ColorMenuSection({ title, colors, activeColor, onColor, onClear, clearL
 }
 
 // The AI's suggestion above the editor, with Apply and Dismiss once it is ready. For "Reply with
-// AI" it also holds the instruction, which stays editable so the reply can be asked for again in
-// other words.
+// AI" and "Write draft" it also holds the instruction, which stays editable so the text can be
+// asked for again in other words.
 function ComposeAiPanel({ panel, mobile = false, onInstructionChange, onGenerate, onApply, onClose }) {
   const { t } = useTranslation();
   const busy = panel.status === 'reading' || panel.status === 'generating';
@@ -3120,17 +3826,24 @@ function ComposeAiPanel({ panel, mobile = false, onInstructionChange, onGenerate
           </button>
         </div>
       )}
-      {panel.status === 'reading' && (
-        <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{t('compose.toolbar.aiReplyReading')}</div>
-      )}
-      {panel.status === 'generating' && !panel.text && (
-        <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{t('compose.toolbar.aiGenerating')}</div>
-      )}
-      {panel.partial && panel.text && panel.status !== 'error' && (
-        <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 6 }}>{t('compose.toolbar.aiReplyPartial')}</div>
-      )}
+      {/* Always there, so a screen reader announces each status line as it changes. */}
+      <div role="status" aria-live="polite">
+        {panel.status === 'reading' && (
+          <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{t('compose.toolbar.aiReplyReading')}</div>
+        )}
+        {panel.status === 'generating' && !panel.text && (
+          <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{t('compose.toolbar.aiGenerating')}</div>
+        )}
+        {panel.partial && panel.text && panel.status !== 'error' && (
+          <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 6 }}>
+            {panel.partial.tooLong
+              ? t('compose.toolbar.aiReplyPartial')
+              : t('compose.toolbar.aiReplyLeftOut', { count: panel.partial.read })}
+          </div>
+        )}
+      </div>
       {panel.status === 'error' ? (
-        <div style={{ fontSize: 12, color: 'var(--red)' }}>{t('compose.toolbar.aiError', { message: panel.text })}</div>
+        <div role="alert" style={{ fontSize: 12, color: 'var(--red)' }}>{t('compose.toolbar.aiError', { message: panel.text })}</div>
       ) : panel.text ? (
         <div style={{ fontSize: 13, color: 'var(--text-primary)', whiteSpace: 'pre-wrap', maxHeight: 160, overflowY: 'auto', lineHeight: 1.5 }}>
           {panel.text}
@@ -3787,14 +4500,15 @@ function AttachmentChips({ attachments, onRemove, mobile }) {
   );
 }
 
-function ChipInput({ chips, onChipsChange, value, onChange, placeholder, autoFocus, inputStyle, getSuggestions, containerStyle }) {
+function ChipInput({ chips, onChipsChange, value, onChange, placeholder, autoFocus, inputRef: givenInputRef, inputStyle, getSuggestions, containerStyle }) {
   const { t } = useTranslation();
   const uiScale = useUiScale();
   const [suggestions, setSuggestions] = useState([]);
   const [suggIdx, setSuggIdx] = useState(-1);
   const debounceRef = useRef(null);
   const wrapperRef = useRef(null);
-  const inputRef = useRef(null);
+  const ownInputRef = useRef(null);
+  const inputRef = givenInputRef ?? ownInputRef;
   const [dropStyle, setDropStyle] = useState(null);
   const [menu, setMenu] = useState(null); // { x, y, index } | null — recipient chip context menu
   const longPressRef = useRef(null);

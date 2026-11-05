@@ -1,11 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { REPAIR_FLAG, signInResultNotice, trustedWrongAccount } from '../utils/accountErrors.js';
 import InboxReplyDraftObserver from './InboxReplyDraftObserver.js';
 import { useStore } from '../store/index.js';
 import { api } from '../utils/api.js';
 import { useWebSocket } from '../hooks/useWebSocket.js';
 import { useMobile } from '../hooks/useMobile.js';
 import { LAYOUTS } from '../layouts.js';
+import { closeOpenMessage } from '../utils/closeMessage.js';
 import { updateFaviconBadge } from '../themes.js';
 import { installResumeRefresh } from '../utils/resumeRefresh.js';
 import { shortcutBus } from '../utils/shortcutBus.js';
@@ -20,8 +22,18 @@ import MessageList from './MessageList.jsx';
 import ReadingPane from './ReadingPane.jsx';
 import NotificationToasts from './NotificationToasts.jsx';
 import CommandPalette from './CommandPalette.jsx';
+import BusinessNotice from './BusinessNotice.jsx';
 import { usePluginSlot, PluginRuntime } from '../plugins/PluginSlot.jsx';
 import { takePendingDeepLink, watchPendingDeepLink } from '../utils/pendingDeepLink.js';
+import { scheduledFeed } from '../utils/scheduledFeed.js';
+import { noticeToast, scheduledLinkId } from '../utils/scheduledView.js';
+import { openScheduledView } from '../utils/scheduledCompose.js';
+import { openSentMessage } from '../utils/openSentMessage.js';
+
+// Opens the Scheduled view at one message, highlighted (a notification link or a toast's Open).
+function openScheduledMessage(id) {
+  openScheduledView(useStore, id);
+}
 
 const ContactsPage = lazy(() => import('./ContactsPage.jsx'));
 const WindowLayer  = lazy(() => import('./WindowLayer.jsx'));
@@ -79,16 +91,6 @@ export default function MailApp() {
 
   const scale = fontSize / 100;
   const hasNativeBridge = Boolean(window.mailflowNative || window.Capacitor?.isNativePlatform?.());
-
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        window.dispatchEvent(new CustomEvent('mailflow:refresh'));
-      }
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
-  }, []);
 
   const [showShortcutHelp, setShowShortcutHelp] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -158,6 +160,10 @@ export default function MailApp() {
   }, []);
 
   const currentLayout = LAYOUTS[layout] || LAYOUTS.comfortable;
+  // List first (#596): on a desktop the list or the open message fills the content area and Back
+  // returns to the list, as on a phone.
+  const listFirst = !isMobile && Boolean(currentLayout.listFirst);
+  const singleView = isMobile || listFirst;
 
   // Shortcut hint (e.g. "⌘/") for the collapse/expand tooltips, derived from the
   // live shortcut map via the existing helpers — no new plumbing. '' when unbound.
@@ -239,16 +245,16 @@ export default function MailApp() {
   useEffect(() => { selectedMessageIdRef.current = selectedMessageId; }, [selectedMessageId]);
 
   useEffect(() => {
-    if (!isMobile) return;
     const prev = prevMessageIdRef.current;
     prevMessageIdRef.current = selectedMessageId;
+    if (!singleView) return;
     if (selectedMessageId && !prev) {
       history.pushState({ mailflow: 'message' }, '', '/');
     }
-  }, [isMobile, selectedMessageId]);
+  }, [singleView, selectedMessageId]);
 
   useEffect(() => {
-    if (!isMobile) return;
+    if (!singleView) return;
     // In standalone PWA mode (iOS home-screen install), push a guard entry on
     // startup so there is always at least one history entry above the baseline.
     // The handler re-pushes it after every popstate so back swipes always land
@@ -267,9 +273,39 @@ export default function MailApp() {
     };
     window.addEventListener('popstate', handler);
     return () => window.removeEventListener('popstate', handler);
-  }, [isMobile, setSelectedMessage]);
+  }, [singleView, setSelectedMessage]);
+
+  // List first: Escape in an open message goes back to the list, unless a menu or dialog is open
+  // (its own Escape closes it).
+  useEffect(() => {
+    if (!listFirst) return undefined;
+    const onKey = (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || !selectedMessageIdRef.current) return;
+      if (composingRef.current || showAdminRef.current || paletteOpenRef.current) return;
+      if (document.querySelector('[role="menu"], [role="dialog"], [role="listbox"]')) return;
+      const tag = e.target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) return;
+      closeOpenMessage();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [listFirst]);
 
   const wsRef = useWebSocket();
+
+  // Scheduled messages (#543, design 5.3): the list and counts follow scheduled_changed, and a
+  // message the sender sent, failed or paused is told in a toast, with View or Open.
+  useEffect(() => scheduledFeed.start({
+    onNotices: (notices) => {
+      for (const notice of notices) {
+        useStore.getState().addNotification(noticeToast(notice, {
+          t,
+          openView: openScheduledMessage,
+          openSent: row => openSentMessage(useStore, { accountId: row.accountId, folder: row.result.sentFolder, messageId: row.result.messageId }),
+        }));
+      }
+    },
+  }), [t]);
 
   // Open a specific message by id (fetch → cache → select). Shared by the on-load
   // deep-link path and the service-worker notification-tap path so both behave
@@ -301,6 +337,9 @@ export default function MailApp() {
   // then open the message. IndexedDB is the reliable channel on iOS (postMessage can
   // be missed on a focus-with-reload, openWindow's URL is ignored on cold launch).
   const openPendingDeepLink = useCallback((url) => {
+    // A scheduled message's push (#543, design 5.3) opens the Scheduled view at that message.
+    const scheduledId = scheduledLinkId(url, window.location.origin);
+    if (scheduledId) { openScheduledMessage(scheduledId); return; }
     try {
       const id = new URL(url, window.location.origin).searchParams.get('m');
       if (id) openDeepLinkMessage(id);
@@ -314,6 +353,11 @@ export default function MailApp() {
   // stored id, plus any target the SW persisted for a notification tap.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const scheduledId = scheduledLinkId(window.location.href);
+    if (scheduledId) {
+      history.replaceState(null, '', window.location.pathname);
+      openScheduledMessage(scheduledId);
+    }
     const deepLinkId = params.get('m') || sessionStorage.getItem('mailflow_deep_link_id');
     if (deepLinkId) {
       sessionStorage.removeItem('mailflow_deep_link_id');
@@ -428,10 +472,13 @@ export default function MailApp() {
     const stopResume = installResumeRefresh({
       doc: document, win: window,
       shouldSkip: () => useStore.getState().isLocked,
+      // The counts request stands for the whole resync: the list reload and the folder requests
+      // fail on their own without saying so, and when the network is not back yet, all of them
+      // do. Its failure has installResumeRefresh run the resync again.
       onResync: () => {
-        refreshCounts();
         refreshFolders();
         window.dispatchEvent(new CustomEvent('mailflow:refresh'));
+        return api.getUnreadCounts().then(setUnreadCounts);
       },
     });
 
@@ -705,17 +752,45 @@ export default function MailApp() {
 
     if (provider) {
       window.history.replaceState({}, '', '/');
+      try { sessionStorage.removeItem(REPAIR_FLAG); } catch { /* storage unavailable */ }
       api.getAccounts()
         .then(accounts => { setAccounts(accounts); })
         .catch(console.error);
       setAdminTab('accounts');
       setShowAdmin(true);
+      // How the first connection went, kept in the session by the sign-in: read it (which also
+      // clears it) and say so here, since no other tab is waiting for it.
+      if (params.get('oauth_result')) {
+        api.oauthResult().then((result) => {
+          const note = signInResultNotice(result, provider);
+          if (note) addNotification({ type: note.type, title: t(note.titleKey, note.values), body: note.bodyKey ? t(note.bodyKey, note.values) : undefined });
+        }).catch(() => {});
+      }
     } else if (oauthError) {
+      // A sign-in that ends in this tab, rather than in the one that started it, says how it went
+      // instead of vanishing. The addresses in a wrong-account answer are shown only for a repair
+      // this tab (or the one that opened it) started: anyone can craft such a link.
       window.history.replaceState({}, '', '/');
+      let repairStarted = false;
+      try { repairStarted = !!sessionStorage.getItem(REPAIR_FLAG); sessionStorage.removeItem(REPAIR_FLAG); } catch { /* storage unavailable */ }
+      const details = params.get('oauth_result') ? api.oauthResult().catch(() => null) : Promise.resolve(null);
+      details.then((result) => {
+        const wrong = trustedWrongAccount(result || { error: oauthError }, repairStarted);
+        addNotification({
+          type: 'error',
+          title: t('accountErrors.signInFailed'),
+          body: wrong ? t('accountErrors.wrongAccount', wrong) : t('accountErrors.signInFailedBody'),
+        });
+      });
     } else if (oidcSuccess) {
       window.history.replaceState({}, '', '/');
       if (oidcSuccess === 'linked') {
         addNotification({ type: 'info', title: t('admin.ssoLinked.title'), body: t('admin.ssoLinked.body') });
+      } else if (oidcSuccess === 'reauth') {
+        // Back from confirming through single sign-on: open the Security settings that asked for it.
+        addNotification({ type: 'info', title: t('admin.ssoReauth.title'), body: t('admin.ssoReauth.body') });
+        setAdminTab('security');
+        setShowAdmin(true);
       }
     } else if (oidcError) {
       window.history.replaceState({}, '', '/');
@@ -817,6 +892,18 @@ export default function MailApp() {
               <Suspense fallback={lazyFallback}><ContactsPage /></Suspense>
             </div>
             <div style={{ display: showContacts ? 'none' : 'flex', flex: 1, minWidth: 0, overflow: 'hidden', height: '100%', flexDirection: currentLayout.direction }}>
+              {listFirst ? (
+                <>
+                  {/* Both stay mounted, as on a phone, so the list keeps its place behind a message. */}
+                  <div style={{ display: selectedMessageId ? 'none' : 'flex', flex: 1, minWidth: 0, overflow: 'hidden', height: '100%' }}>
+                    <MessageList />
+                  </div>
+                  <div style={{ display: selectedMessageId ? 'flex' : 'none', flex: 1, minWidth: 0, overflow: 'hidden', height: '100%' }}>
+                    <ReadingPane />
+                  </div>
+                </>
+              ) : (
+              <>
               <MessageList />
               {currentLayout.direction === 'row' && (
                 <div
@@ -831,6 +918,8 @@ export default function MailApp() {
                 />
               )}
               <ReadingPane />
+              </>
+              )}
               {/* Generic right-sidebar column, populated from the content seam above. */}
               {currentLayout.direction === 'row' && rightSidebarContent != null && (
                 <>
@@ -901,6 +990,7 @@ export default function MailApp() {
       {!isMobile && <Suspense fallback={null}><WindowLayer /></Suspense>}
       <Suspense fallback={null}>{hasNativeBridge && <ElectronNotificationBridge />}</Suspense>
       <NotificationToasts />
+      <BusinessNotice hidden={composing || showAdmin || (isMobile && mobileSidebarOpen)} />
       <PluginRuntime />
       <CommandPalette open={paletteOpen} labelPickerMessage={labelPickerMessage}
         onClose={() => { setPaletteOpen(false); setLabelPickerMessage(null); }} />

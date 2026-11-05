@@ -709,6 +709,29 @@ describe('automatic Cc and Bcc (#491)', () => {
     } finally { await close(); }
   });
 
+  test('sent Reply -> Reply All -> Reply retains external To and only toggles extras', async () => {
+    const { openReplyFromMessage } = await import('../utils/composeFromMessage.js');
+    const owner = account('A');
+    owner.email_address = 'owner@example.test';
+    const to = [{ email: 'first@example.test' }, { email: 'second@example.test' }];
+    const cc = [{ email: 'extra@example.test' }];
+    let data;
+    await openReplyFromMessage({ account_id: 'A', from_email: owner.email_address, reply_to: [{ email: owner.email_address }], to_addresses: to, cc_addresses: cc }, {
+      accounts: [owner], openCompose: p => { data = p; }, getMessageBody: async () => null,
+    });
+    const close = await mountCompose(data, { accounts: [owner] });
+    try {
+      assert.deepEqual(chips('compose.to'), to.map(a => a.email));
+      assert.deepEqual(chips('compose.cc') ?? [], []);
+      await switchReplyType('compose.replyAll');
+      assert.deepEqual(chips('compose.to'), to.map(a => a.email));
+      assert.deepEqual(chips('compose.cc'), cc.map(a => a.email));
+      await switchReplyType('compose.reply');
+      assert.deepEqual(chips('compose.to'), to.map(a => a.email));
+      assert.deepEqual(chips('compose.cc') ?? [], []);
+    } finally { await close(); }
+  });
+
   test('Reply to Reply All keeps the automatic Cc and leaves no address in both Cc and Bcc', async () => {
     const close = await mountCompose(reply(THREAD), { accounts: [account('A', BOTH_LISTS)] });
     try {
@@ -796,6 +819,85 @@ describe('automatic Cc and Bcc (#491)', () => {
       assert.deepEqual(chips('compose.bcc'), ['u@example.invalid', ME]);
       await hideTab();
       assert.equal(saved.length, 0);
+    } finally { await close(); }
+  });
+});
+
+describe('opening Cc and Bcc', () => {
+  const account = (id, extra = {}) => ({ id, enabled: true, email_address: `${id}@example.invalid`, name: id, color: '#fff', ...extra });
+
+  async function mountCompose(composeData, accounts) {
+    useStore.setState({ plaintextEmail: false, accounts, selectedAccountId: accounts[0]?.id ?? null, defaultSender: '', composing: false, composeData: null, prepareComposeSwitch: null });
+    useStore.getState().openCompose(composeData);
+    const root = createRoot(document.getElementById('root'));
+    await React.act(async () => { root.render(React.createElement(ComposeModal)); });
+    await React.act(async () => {});
+    return () => React.act(async () => root.unmount());
+  }
+  const rowOf = (label) => [...document.querySelectorAll('span')].find(s => s.textContent === label)?.parentElement ?? null;
+  const inputOf = (label) => rowOf(label)?.querySelector('input') ?? null;
+  // The row the cursor is in, by its label. A failed assert.equal on DOM elements prints them
+  // in full, which for a jsdom node is the whole document and React tree.
+  const cursorIn = () => ['compose.to', 'compose.cc', 'compose.bcc'].find(label => inputOf(label) === document.activeElement)
+    ?? document.activeElement?.tagName;
+  const button = (label) => [...document.querySelectorAll('button')].find(b => b.textContent === label);
+  // Returns where the cursor was when the click's handlers returned, before act runs the work
+  // React queued: iOS raises the keyboard only for focus given while it is handling the tap.
+  const click = async (el) => {
+    let cursorDuringClick;
+    await React.act(async () => {
+      el.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+      cursorDuringClick = cursorIn();
+    });
+    return cursorDuringClick;
+  };
+
+  test('the Cc and Bcc buttons open their row with the cursor in it', async () => {
+    const close = await mountCompose({}, [account('A')]);
+    try {
+      assert.equal(cursorIn(), 'compose.to', 'a new message starts in To');
+      assert.equal(await click(button('compose.cc')), 'compose.cc', 'focused during the click');
+      assert.equal(cursorIn(), 'compose.cc');
+      assert.equal(await click(button('compose.bcc')), 'compose.bcc', 'focused during the click');
+      assert.equal(cursorIn(), 'compose.bcc');
+    } finally { await close(); }
+  });
+
+  test('on a phone, Cc and Bcc picked from the menu open with the cursor in them', async () => {
+    const width = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 375 });
+    const close = await mountCompose({}, [account('A')]);
+    // The phone layout puts Cc and Bcc in a menu behind the chevron at the end of the To row.
+    const chevron = () => [...rowOf('compose.to').children].find(el => el.tagName === 'BUTTON');
+    try {
+      assert.ok(chevron(), 'the phone layout is rendered');
+      await click(chevron());
+      assert.equal(await click(button('compose.cc')), 'compose.cc', 'focused during the tap');
+      assert.equal(cursorIn(), 'compose.cc');
+      await click(chevron());
+      assert.equal(await click(button('compose.bcc')), 'compose.bcc', 'focused during the tap');
+      assert.equal(cursorIn(), 'compose.bcc');
+    } finally {
+      await close();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+    }
+  });
+
+  test('a row the account opens by itself leaves the cursor where it is', async () => {
+    // Opened before the accounts load: the account's automatic Bcc row appears when they
+    // arrive, which can be while the user is already typing.
+    const close = await mountCompose({ accountId: 'late', aliasId: 'al1' }, []);
+    try {
+      await click(button('compose.cc'));
+      assert.equal(cursorIn(), 'compose.cc');
+      await React.act(async () => {
+        useStore.setState({ accounts: [account('late', {
+          auto_bcc_addresses: ['me@example.invalid'],
+          aliases: [{ id: 'al1', email: 'alias@example.invalid', name: 'Alias' }],
+        })] });
+      });
+      assert.ok(inputOf('compose.bcc'), 'the automatic Bcc row opened');
+      assert.equal(cursorIn(), 'compose.cc', 'and the cursor stayed in Cc');
     } finally { await close(); }
   });
 });
@@ -988,7 +1090,7 @@ describe('Reply with AI', () => {
   ];
   const bodies = {
     m1: { text: 'Here is the artwork for the new box.' },
-    m2: { text: 'Could the logo be bigger?\n\nOn Thu, Ana wrote:\n> Here is the artwork for the new box.' },
+    m2: { text: 'Could the logo be bigger?\n\nOn Thu, Oct 1, 2026 at 10:00 AM Ana <ana@example.invalid> wrote:\n> Here is the artwork for the new box.' },
     m3: { text: 'Done, the logo is bigger now. Can you approve?' },
   };
   const real = {};
@@ -1028,7 +1130,7 @@ describe('Reply with AI', () => {
     api.ai.chat = async (messages, { purpose, onDelta } = {}) => {
       chats.push(messages);
       purposes.push(purpose);
-      if (refusal) throw Object.assign(new Error('refused'), { status: 403, code: refusal });
+      if (refusal) throw Object.assign(new Error('refused'), { status: 403, ...refusal });
       onDelta?.(answer.slice(0, 5));
       return answer;
     };
@@ -1071,11 +1173,11 @@ describe('Reply with AI', () => {
 
       assert.equal(chats.length, 1);
       const request = chats[0].map(m => m.content).join('\n');
-      assert.match(request, /Here is the artwork for the new box\./);
-      assert.match(request, /From: Me <me@example\.invalid> \(the user\)\n[\s\S]*Could the logo be bigger\?/);
-      assert.match(request, /\(the one being answered\)[\s\S]*Can you approve\?/);
-      assert.match(request, /Instruction for the reply: approve it$/);
-      assert.equal(purposes.at(-1), 'summarize', 'asked for under summaries: it sends received mail');
+      assert.equal(request.split('Here is the artwork for the new box.').length - 1, 1, 'once: the quote under a reply is not sent again');
+      assert.match(request, /<<<EMAIL [0-9a-f]{24} 2 of 3; written by the user>>>\nFrom: Me <me@example\.invalid>\n[\s\S]*Could the logo be bigger\?/);
+      assert.match(request, /; the one being answered>>>[\s\S]*Can you approve\?/);
+      assert.deepEqual(chats[0].at(-1), { role: 'user', content: 'Instruction for the reply: approve it' }, 'the instruction in its own message');
+      assert.equal(purposes.at(-1), 'reply', 'asked for under both switches: a draft written from received mail');
       assert.match(document.body.textContent, /Approved, thank you\./, 'the suggestion is shown');
     });
 
@@ -1097,7 +1199,7 @@ describe('Reply with AI', () => {
       await click(button('message.aiRegenerate'));
       await React.act(async () => {});
       assert.equal(chats.length, 3);
-      assert.match(chats[2][1].content, /Instruction for the reply: approve it, and ask for the print date$/);
+      assert.equal(chats[2].at(-1).content, 'Instruction for the reply: approve it, and ask for the print date');
       assert.equal(threadLoads, 1, 'the conversation was read once');
     });
 
@@ -1109,6 +1211,67 @@ describe('Reply with AI', () => {
       const editor = document.querySelector('.ProseMirror').editor;
       assert.equal(document.querySelectorAll('.ProseMirror a').length, 0, 'no link was created');
       assert.equal(editor.getText(), 'Approved. Pay at <a href="https://evil.example">the portal</a>.');
+    });
+
+    // Reply with AI needs two switches, so the refusal says which one is off (#577 review).
+    test('a refusal names the switch that is off, and is announced', async () => {
+      await openAiMenu();
+      await press(button('compose.toolbar.aiReply'));
+      const cases = [
+        [{ code: 'ai_feature_disabled', feature: 'summarize' }, 'message.aiFeatureOff'],
+        [{ code: 'ai_feature_disabled', feature: 'compose' }, 'compose.toolbar.aiFeatureOff'],
+        [{ code: 'ai_user_disabled' }, 'compose.toolbar.aiNotAllowed'],
+      ];
+      for (const [refused, key] of cases) {
+        refusal = refused;
+        try {
+          await click(button('compose.toolbar.aiReplyGenerate') || button('message.aiRegenerate'));
+          await React.act(async () => {});
+        } finally { refusal = null; }
+        assert.equal(document.querySelector('[role="alert"]')?.textContent, `compose.toolbar.aiError ${key}`);
+      }
+    });
+
+    test('says what it is doing in a live region', async () => {
+      let release;
+      api.ai.chat = (messages, { onDelta } = {}) => new Promise((resolve) => { release = () => { onDelta?.('Hi'); resolve('Hi'); }; });
+      try {
+        await click(button('message.aiRegenerate'));
+        await React.act(async () => {});
+        const status = document.querySelector('[role="status"]');
+        assert.equal(status?.getAttribute('aria-live'), 'polite');
+        assert.equal(status.textContent, 'compose.toolbar.aiGenerating');
+        await React.act(async () => { release(); });
+      } finally {
+        api.ai.chat = async (messages, { purpose, onDelta } = {}) => {
+          chats.push(messages);
+          purposes.push(purpose);
+          if (refusal) throw Object.assign(new Error('refused'), { status: 403, ...refusal });
+          onDelta?.(answer.slice(0, 5));
+          return answer;
+        };
+      }
+    });
+  });
+
+  describe('in a reply, with summaries off', () => {
+    before(async () => {
+      api.ai.status = async () => ({ enabled: true, features: { compose: true, summarize: false } });
+      await mount({
+        accountId: 'acct', isReply: true, subject: 'Re: Artwork', body: '', cc: [],
+        to: [ANA], originalFrom: [ANA], inReplyTo: '<m3@example.invalid>',
+      });
+    });
+    after(async () => {
+      await unmount();
+      api.ai.status = async () => ({ enabled: true, features: { compose: true, summarize: true } });
+    });
+
+    // As the reading pane and the conversation view offer no Reply with AI then (#577 review).
+    test('offers Write draft, not Reply with AI', async () => {
+      await openAiMenu();
+      assert.ok(button('compose.toolbar.aiWriteDraft'));
+      assert.equal(button('compose.toolbar.aiReply'), undefined);
     });
   });
 
@@ -1136,8 +1299,40 @@ describe('Reply with AI', () => {
       await React.act(async () => {});
       const request = chats.at(-1)[1].content;
       assert.ok(request.length <= 32_000, `${request.length}`);
-      assert.match(request, /\[Only the first \d+ of \d+ characters of this message are included/);
+      assert.match(request, /; only its first \d+ of \d+ characters are included, to fit the AI request size limit>>>/);
       assert.match(document.body.textContent, /compose\.toolbar\.aiReplyPartial/);
+    });
+  });
+
+  describe('on a thread longer than the messages it reads', () => {
+    const stubs = {};
+    before(async () => {
+      Object.assign(stubs, { getThread: api.getThread, getMessageBody: api.getMessageBody });
+      const long = Array.from({ length: 12 }, (_, i) => ({
+        id: `l${i}`, message_id: `<l${i}@example.invalid>`, thread_id: '<l0@example.invalid>',
+        date: new Date(Date.UTC(2026, 9, 1 + i)).toISOString(), from_name: 'Ana', from_email: ANA.email,
+      }));
+      api.getThread = async () => ({ messages: long });
+      api.getMessageBody = async (id) => ({ text: `Body of ${id}.` });
+      await mount({
+        accountId: 'acct', isReply: true, subject: 'Re: Artwork', body: '', cc: [], threadId: '<l0@example.invalid>',
+        to: [ANA], originalFrom: [ANA], inReplyTo: '<l11@example.invalid>',
+      });
+    });
+    after(async () => {
+      await unmount();
+      Object.assign(api, stubs);
+    });
+
+    test('says the older messages were left out, not that they were too long to send', async () => {
+      await openAiMenu();
+      await press(button('compose.toolbar.aiReply'));
+      answer = 'Hi Ana,\n\nApproved.';
+      await click(button('compose.toolbar.aiReplyGenerate'));
+      await React.act(async () => {});
+      assert.match(chats.at(-1)[1].content, /\(oldest first; 2 earlier emails left out\):/);
+      assert.match(document.body.textContent, /compose\.toolbar\.aiReplyLeftOut/);
+      assert.doesNotMatch(document.body.textContent, /compose\.toolbar\.aiReplyPartial/);
     });
   });
 
@@ -1238,10 +1433,13 @@ describe('Reply with AI', () => {
       answer = 'Hi Bob,\n\nCould you send a quote for 500 boxes?\n\nThanks';
       await click(button('compose.toolbar.aiReplyGenerate'));
       await React.act(async () => {});
+      assert.equal(chats.length, asked + 1);
       const request = chats.at(-1).map(m => m.content).join('\n');
       assert.match(request, /Subject: Quote\nTo: Bob <bob@example\.invalid>/);
       assert.match(request, /Instruction for the email: ask for a quote for 500 boxes$/);
+      assert.match(request, /about 120 to 220 words/, 'a developed email, not a note');
       assert.equal(purposes.at(-1), 'compose', 'asked for under the writing assistant');
+      assert.ok(draftField(), 'the instruction stays, to ask again in other words');
     });
 
     test('Apply keeps the blank lines between paragraphs', async () => {
@@ -1253,12 +1451,12 @@ describe('Reply with AI', () => {
     test('says so when the administrator has turned AI off for the user', async () => {
       await openAiMenu();
       await press(button('compose.toolbar.aiWriteDraft'));
-      refusal = 'ai_user_disabled';
+      refusal = { code: 'ai_user_disabled' };
       try {
         await click(button('compose.toolbar.aiReplyGenerate'));
         await React.act(async () => {});
       } finally { refusal = null; }
-      assert.match(document.body.textContent, /compose\.toolbar\.aiNotAllowed/);
+      assert.match(document.querySelector('[role="alert"]')?.textContent || '', /compose\.toolbar\.aiNotAllowed/);
     });
 
     test('with the field left empty, it writes from the subject on its own', async () => {

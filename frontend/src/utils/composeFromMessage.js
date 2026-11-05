@@ -1,5 +1,6 @@
 import { pickReplyAlias } from './replyAlias.js';
 import { api } from './api.js';
+import { folderRole } from './folderDisplay.js';
 
 export function initialComposeFocus({ isReply = false, isForward = false } = {}) {
   return isReply && !isForward ? 'editor' : 'to';
@@ -7,6 +8,12 @@ export function initialComposeFocus({ isReply = false, isForward = false } = {})
 
 export function isComposeSendShortcut(event) {
   return event?.key === 'Enter' && !event.repeat && !event.shiftKey && !event.altKey
+    && (!!event.ctrlKey !== !!event.metaKey);
+}
+
+// Ctrl/Cmd+Shift+Enter opens Send later (#543, design 5.1); it schedules nothing by itself.
+export function isSendLaterShortcut(event) {
+  return event?.key === 'Enter' && !event.repeat && !!event.shiftKey && !event.altKey
     && (!!event.ctrlKey !== !!event.metaKey);
 }
 
@@ -25,47 +32,89 @@ const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 
-// `aiReply` opens the composer with "Reply with AI" ready for the user's instruction.
-export async function openReplyFromMessage(message, { accounts, openCompose, getMessageBody, replyAll = false, aiReply = false }) {
-  const replyToArr = Array.isArray(message.reply_to)
-    ? message.reply_to
-    : (() => { try { return JSON.parse(message.reply_to || '[]'); } catch { return []; } })();
-  const replyTarget = (replyToArr.length && replyToArr[0].email)
-    ? replyToArr[0]
-    : { name: message.from_name || '', email: message.from_email || '' };
-  const sender = replyTarget.email ? [replyTarget] : [];
+const emailKey = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
 
-  const myAccount = accounts.find(a => a.id === message.account_id);
-  const myEmail = myAccount?.email_address || '';
-  const myAddresses = new Set([
-    myEmail.toLowerCase(),
-    ...(myAccount?.aliases || []).map(al => al.email.toLowerCase()),
-  ]);
+function arrayField(raw) {
+  try {
+    const list = Array.isArray(raw) ? raw : JSON.parse(raw || '[]');
+    return Array.isArray(list) ? list : [];
+  } catch { return []; }
+}
 
-  // Delivered-To first, then the same To/Cc/From scan this used to do inline. Replying
-  // from the list and from the reading pane must choose the same alias, and the pane's
-  // version was the one that had been fixed.
-  const replyAliasId = pickReplyAlias({
-    aliases: myAccount?.aliases || [],
-    deliveryAddresses: message.delivery_addresses,
-    toAddresses: message.to_addresses,
-    ccAddresses: message.cc_addresses,
-    fromEmail: message.from_email,
+const addressList = raw => arrayField(raw).filter(a => a && emailKey(a.email));
+
+// A conversation row in the grouped list is labeled with its thread's first sender and subject,
+// but stands for the thread's newest message: the list query adds that message's own sender and
+// subject as reply_from_* and reply_subject. Shown or acted on, the message is its own.
+export function rowOwnMessage(row) {
+  if (!row || !Object.hasOwn(row, 'reply_from_email')) return row;
+  return {
+    ...row,
+    from_email: row.reply_from_email,
+    from_name: row.reply_from_name,
+    ...(Object.hasOwn(row, 'reply_subject') ? { subject: row.reply_subject } : {}),
+  };
+}
+
+const replySender = message => Object.hasOwn(message, 'reply_from_email')
+  ? { email: message.reply_from_email, name: message.reply_from_name || '' }
+  : { email: message.from_email, name: message.from_name || '' };
+
+// A copy in the account's Sent folder is the user's own, even when it went out from a "Send as" or
+// delegated address that MailFlow doesn't list as an alias. `folders` is the store's folder lists by
+// account; the store isn't imported here, as backend tests load this file without the frontend's packages.
+const SENT_NAMES = /^(?:\[gmail\]\/|\[google mail\]\/)?sent(?:\s+(?:items|mail|messages))?$/i;
+function isSentCopy(message, account, folders) {
+  if (!message?.folder) return false;
+  const folder = (folders?.[message.account_id] || []).find(f => f.path === message.folder);
+  const role = folderRole(folder || { path: message.folder }, account?.folder_mappings);
+  if (role) return role === 'sent';
+  return SENT_NAMES.test(message.folder);
+}
+
+export function pickMessageReplyAlias(message, account) {
+  const { email } = replySender(message);
+  return pickReplyAlias({
+    aliases: account?.aliases || [],
+    deliveryAddresses: arrayField(message.delivery_addresses).filter(a => typeof a === 'string'),
+    toAddresses: addressList(message.to_addresses),
+    ccAddresses: addressList(message.cc_addresses),
+    fromEmail: typeof email === 'string' ? email : '',
   });
+}
 
-  const allRecipients = (() => {
-    try {
-      const toArr = Array.isArray(message.to_addresses)
-        ? message.to_addresses
-        : JSON.parse(message.to_addresses || '[]');
-      const ccArr = Array.isArray(message.cc_addresses)
-        ? message.cc_addresses
-        : JSON.parse(message.cc_addresses || '[]');
-      return [...toArr, ...ccArr].filter(
-        t => t.email && !myAddresses.has(t.email.toLowerCase()) && t.email !== replyTarget.email
-      );
-    } catch { return []; }
-  })();
+export function resolveReplyRecipients(message, account, folders) {
+  const owned = new Set([account?.email_address, ...(account?.aliases || []).map(a => a?.email)].map(emailKey).filter(Boolean));
+  const unique = (list, excluded = new Set()) => list.filter(a => {
+    const key = emailKey(a.email);
+    if (excluded.has(key)) return false;
+    excluded.add(key);
+    return true;
+  });
+  const to = unique(addressList(message.to_addresses));
+  const cc = unique(addressList(message.cc_addresses));
+  const external = list => list.filter(a => !owned.has(emailKey(a.email)));
+  const from = addressList([replySender(message)]);
+  const externalTo = external(to);
+  const externalCc = external(cc);
+  const externalReplyTo = external(addressList(message.reply_to)).slice(0, 1);
+  // Authorship belongs to this account, even when its sent copy carries a team Reply-To. With
+  // nobody else in To or Cc, as on a contact form that mails itself, its Reply-To is who to answer.
+  const targets = owned.has(emailKey(from[0]?.email)) || isSentCopy(message, account, folders)
+    ? (externalTo.length ? externalTo : externalCc.length ? externalCc
+      : externalReplyTo.length ? externalReplyTo : to.length ? to : cc)
+    : addressList(message.reply_to).slice(0, 1);
+  const replyTo = targets.length ? targets : from;
+  const extras = unique([...externalTo, ...externalCc], new Set(replyTo.map(a => emailKey(a.email))));
+  return { to: replyTo, cc: extras, originalFrom: replyTo, allRecipients: extras };
+}
+
+// `aiReply` opens the composer with "Reply with AI" ready for the user's instruction.
+export async function openReplyFromMessage(message, { accounts, folders, openCompose, getMessageBody, replyAll = false, aiReply = false }) {
+  const myAccount = accounts.find(a => a.id === message.account_id);
+  const { to: sender, allRecipients } = resolveReplyRecipients(message, myAccount, folders);
+
+  const replyAliasId = pickMessageReplyAlias(message, myAccount);
 
   const referencesChain = [message.in_reply_to, message.message_id]
     .filter(Boolean).join(' ').trim() || null;
@@ -73,10 +122,12 @@ export async function openReplyFromMessage(message, { accounts, openCompose, get
 
   const replyBody = await getMessageBody(message.id).catch(() => null);
   const replyDate = message.date ? new Date(message.date).toLocaleString() : '';
-  const replySafeName = (message.from_name || '').replace(/[\r\n]+/g, ' ');
+  const replyAuthor = replySender(message);
+  const replyEmail = replyAuthor.email || '';
+  const replySafeName = replyAuthor.name.replace(/[\r\n]+/g, ' ');
   const replyFromStr = replySafeName
-    ? `${replySafeName} <${message.from_email}>`
-    : message.from_email || '';
+    ? `${replySafeName} <${replyEmail}>`
+    : replyEmail;
   const quotedText = replyBody?.text
     ? `\n\n---\nOn ${replyDate}, ${replyFromStr} wrote:\n${replyBody.text.split('\n').map(l => '> ' + l).join('\n')}`
     : '';
@@ -106,7 +157,8 @@ export async function openReplyFromMessage(message, { accounts, openCompose, get
   });
 }
 
-export async function openForwardFromMessage(message, { openCompose, getMessageBody }) {
+export async function openForwardFromMessage(row, { openCompose, getMessageBody }) {
+  const message = rowOwnMessage(row);
   let fwdBody = await getMessageBody(message.id).catch(() => null);
   // Large inline images are fitted for reading; a recipient gets them as they were sent.
   if (fwdBody?.inlineImagesFitted) {

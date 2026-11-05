@@ -1,8 +1,11 @@
 import { create } from 'zustand';
 import { resolveConversationMode, groupsMessageList, conversationModeTransition, isConversationMode } from '../utils/conversationMode.js';
+import { applyMessageUpdate } from '../utils/readState.js';
 import { api } from '../utils/api.js';
+import { signOut as signOutAndLeave } from '../utils/signOut.js';
 import { mergeCountSnapshots, adjustCountPending, expireCountPending, settleCountPending, displayCountSnapshot, mergeFolderSnapshots } from '../utils/countSnapshots.js';
 import { resolveSelectedAccount, pruneFolders } from '../utils/accountScope.js';
+import { UNDO_COMMIT_DELAY_MS } from '../utils/undoableAction.js';
 import { aiRuns } from '../utils/aiRunRegistry.js';
 import { applyTheme, applyCustomCss, getInitialTheme } from '../themes.js';
 import { applyFontSet, applyFontSize, effectiveFontSet, isRetroFont, THEME_FONT } from '../fonts.js';
@@ -28,6 +31,7 @@ import {
 import { removeThreadCacheEntry } from '../utils/threadedArchive.js';
 import i18n, { initialLanguage } from '../i18n.js';
 import { createPrefSaveQueue } from '../utils/prefSaveQueue.js';
+import { compareListOrder, isDefaultListOrder, listOrderFor, listSortKey } from '../utils/listSort.js';
 
 // Accumulate rapid preference changes and flush at most once per second. The queue itself
 // lives in prefSaveQueue.js so its behaviour is testable without a network or a DOM.
@@ -88,6 +92,12 @@ function readGtdCollapsedSections() {
 }
 
 let pendingCountTimer;
+
+// The Scheduled view's state (#543), cleared with the user's other mail state on a sign-out or
+// a lock: subjects and recipients are the user's content.
+const SCHEDULED_RESET = {
+  scheduledCount: 0, scheduledAttention: 0, scheduledList: null, scheduledSummaries: {}, scheduledHighlight: null,
+};
 function expirePendingCounts() {
   clearTimeout(pendingCountTimer);
   const deadlines = Object.values(useStore.getState().pendingCounts).map(p => p.expiresAt);
@@ -104,6 +114,20 @@ function expirePendingCounts() {
   }, Math.max(1, Math.min(...deadlines) - Date.now()));
 }
 
+// The list a message was taken out of, by id, until it is put back (#630). An Undo, or a failed
+// request, puts messages back into whatever list is showing; after the reader moved to another
+// folder or account, that put them into a list they don't belong to. They are put back only while
+// the list they left is still the one showing; otherwise that list loads them again when reopened.
+const removedFromView = new Map();
+const listViewOf = state => JSON.stringify([state.selectedAccountId ?? null, state.selectedFolder ?? null,
+  String(state.searchQuery || '').trim(), Boolean(state.searchAllFolders), state.activeGtdTab ?? null, Boolean(state.threadedView),
+  listOrderFor(state.listSort, state.selectedAccountId, state.selectedFolder), state.listFilter ?? null]);
+function noteRemoved(state, ids) {
+  if (removedFromView.size > 5000) removedFromView.clear();
+  const view = listViewOf(state);
+  for (const id of ids) removedFromView.set(id, view);
+}
+
 export const useStore = create((set, get) => ({
   // Auth
   user: null,
@@ -118,9 +142,7 @@ export const useStore = create((set, get) => ({
       // run that outlived a logout would finish and write the previous user's result into this
       // device's cache, under their message id, for whoever signs in next.
       aiRuns.abortAll();
-      // The message remembered for the lock screen is the leaving user's too. After a lockout,
-      // App.jsx clears the lock right after it clears the user, and setLocked(false) would
-      // restore that message for whoever signs in next.
+      // The message remembered for the lock screen is the leaving user's too.
       if (get().user) localStorage.removeItem('mailflow_locked_message');
     }
     set(state => ({
@@ -129,6 +151,7 @@ export const useStore = create((set, get) => ({
         serverUnreadCounts: { total: 0, byAccount: {}, snapshots: {} }, pendingCounts: {},
         unreadCounts: { total: 0, byAccount: {}, snapshots: {}, complete: false },
         snoozedCount: 0,
+        ...SCHEDULED_RESET,
         senderFaviconsLoaded: false,
         senderFavicons: false,
         senderFaviconsSaving: false,
@@ -144,7 +167,7 @@ export const useStore = create((set, get) => ({
         threadMessages: {}, expandedThreadId: null,
         accounts: [], accountsReady: false, folders: {},
         notifications: [], backfillProgress: {},
-        gtdSections: null, categoryCounts: {}, activeGtdTab: null,
+        gtdSections: null, categoryCounts: {}, categoryTotals: {}, activeGtdTab: null,
         // Reply-draft lookups and handoffs still in flight stop on the user id, so the
         // revision need not move.
         replyDrafts: {},
@@ -155,12 +178,30 @@ export const useStore = create((set, get) => ({
         autoOpenReplyDrafts: false, afterRemove: 'next', darkEmailBodies: true,
         // Folder shortcuts name the previous user's accounts and folders. Left in place, the
         // next user's first favorite saved them into that user's own preferences.
-        favoriteFolders: [], recentFolders: [], defaultSender: '',
+        favoriteFolders: [], recentFolders: [], defaultSender: '', listSort: {},
         collapsedFolders: [], expandedAccounts: {},
       } : {}),
     }));
   },
   updateUser: (updates) => set(state => ({ user: state.user ? { ...state.user, ...updates } : state.user })),
+  // The sidebar and the lock screen sign out here, through the shared helper (#523, #310).
+  signOut: async () => {
+    // Before the request, not after it: if the page reloads while the request is out and the
+    // server did sign out, the next load clears the lock with no user signed in, which reopens
+    // this message for whoever signs in next.
+    localStorage.removeItem('mailflow_locked_message');
+    let loggedOut = false;
+    await signOutAndLeave({
+      setUser: get().setUser,
+      logout: async () => { const res = await api.logout(); loggedOut = true; return res; },
+      navigate: (url) => {
+        // If the sign-out failed, the session may still be alive, and unlocked if the lock
+        // request failed too. Keep the lock then, so the next load sends it again.
+        if (loggedOut) get().setLocked(false);
+        window.location.href = url;
+      },
+    });
+  },
 
   // Plugin activation — the per-user set of activated plugin ids (users.preferences.enabledPlugins).
   // Hydrated in loadPreferences and mutated only via setPluginActivated (the Plugins settings
@@ -204,12 +245,16 @@ export const useStore = create((set, get) => ({
         folders: {}, selectedMessageId: null,
         unreadCounts: { total: 0, byAccount: {} },
         snoozedCount: 0,
+        ...SCHEDULED_RESET,
         notifications: [], threadMessages: {}, expandedThreadId: null,
         backfillProgress: {},
-        gtdSections: null, categoryCounts: {}, activeGtdTab: null,
+        gtdSections: null, categoryCounts: {}, categoryTotals: {}, activeGtdTab: null,
       });
     } else {
-      const restoredMessageId = localStorage.getItem('mailflow_locked_message') || null;
+      // Only for a signed-in user, who is the one unlocking. With nobody signed in (after a
+      // lockout, or on a cold load that found the locked session expired), it is the previous
+      // user's message, and it would open for whoever signs in next: signing in doesn't reload.
+      const restoredMessageId = (get().user && localStorage.getItem('mailflow_locked_message')) || null;
       localStorage.removeItem('mailflow_locked_message');
       localStorage.removeItem('mailflow_locked');
       set({ isLocked: false, selectedMessageId: restoredMessageId });
@@ -307,7 +352,7 @@ export const useStore = create((set, get) => ({
     return messages === state.messages ? {} : { messages };
   }),
   updateMessage: (id, updates) => set(state => {
-    const apply = (m) => m.id === id ? { ...m, ...updates } : m;
+    const apply = (m) => m.id === id ? applyMessageUpdate(m, updates) : m;
     const threadMessages = Object.fromEntries(
       Object.entries(state.threadMessages).map(([tid, msgs]) => [tid, msgs.map(apply)])
     );
@@ -331,7 +376,7 @@ export const useStore = create((set, get) => ({
     });
     return { messages, searchResults: state.searchResults.map(apply), threadMessages };
   }),
-  removeMessage: (id) => set(state => ({
+  removeMessage: (id) => set(state => (noteRemoved(state, new Set([id])), {
     messages: state.messages.filter(m => m.id !== id),
     searchResults: state.searchResults.filter(m => m.id !== id),
     selectedMessageId: state.selectedMessageId === id ? null : state.selectedMessageId,
@@ -343,6 +388,7 @@ export const useStore = create((set, get) => ({
   removeMessages: (ids) => set(state => {
     const idSet = ids instanceof Set ? ids : new Set(ids);
     if (idSet.size === 0) return {};
+    noteRemoved(state, idSet);
     return {
       messages: state.messages.filter(m => !idSet.has(m.id)),
       searchResults: state.searchResults.filter(m => !idSet.has(m.id)),
@@ -350,8 +396,16 @@ export const useStore = create((set, get) => ({
     };
   }),
   restoreMessages: (msgs) => set(state => {
-    const list = Array.isArray(msgs) ? msgs : [msgs];
+    const view = listViewOf(state);
+    const list = (Array.isArray(msgs) ? msgs : [msgs]).filter(m => {
+      const from = removedFromView.get(m?.id);
+      removedFromView.delete(m?.id);
+      return from === undefined || from === view;
+    });
+    if (!list.length) return {};
+    // Back where the server would list it: the folder's order (#528), newest first for search.
     const sort = arr => [...arr].sort((a, b) => new Date(b.date) - new Date(a.date));
+    const sortList = arr => [...arr].sort(compareListOrder(listOrderFor(state.listSort, state.selectedAccountId, state.selectedFolder)));
     // Deduplicate against both the main list and searchResults by stable identity (Message-ID when
     // present, else id): if the message is already present — including re-added by a network
     // refresh under a regenerated id (matched via Message-ID) — skip it. The local copy carries the
@@ -360,7 +414,7 @@ export const useStore = create((set, get) => ({
     if (missing.length === 0 && !state.searchQuery.trim()) return {};
     const missingFromSearch = missingByIdentity(state.searchResults, list);
     return {
-      messages: missing.length ? sort([...state.messages, ...missing]) : state.messages,
+      messages: missing.length ? sortList([...state.messages, ...missing]) : state.messages,
       searchResults: state.searchQuery.trim() && missingFromSearch.length
         ? sort([...state.searchResults, ...missingFromSearch])
         : state.searchResults,
@@ -384,6 +438,22 @@ export const useStore = create((set, get) => ({
   unreadCounts: { total: 0, byAccount: {}, snapshots: {}, complete: false },
   // How many messages are snoozed (#269), from the same server count as the badges.
   snoozedCount: 0,
+  // Scheduled send (#543, design 5.3): the pending count and how many need attention, from the
+  // same server count; the Scheduled view's list as GET /mail/scheduled last returned it (null
+  // until it is loaded), the subjects and recipients seen for each message (the server deletes them
+  // once it is sent, so a message sent while this tab was open still shows what it was), and the
+  // message a notification link asked to show.
+  ...SCHEDULED_RESET,
+  setScheduledList: (list) => set(state => {
+    if (state.isLocked) return {};
+    const summaries = {};
+    for (const m of list?.messages || []) {
+      const summary = m.summary || state.scheduledSummaries[m.id];
+      if (summary) summaries[m.id] = summary;
+    }
+    return { scheduledList: list, scheduledSummaries: summaries };
+  }),
+  setScheduledHighlight: (id) => set({ scheduledHighlight: id || null }),
   setUnreadCounts: (counts) => set(state => {
     if (state.isLocked) return {};
     const server = mergeCountSnapshots(state.serverUnreadCounts, counts);
@@ -394,21 +464,26 @@ export const useStore = create((set, get) => ({
     if (!Object.keys(pending).length) { clearTimeout(pendingCountTimer); pendingCountTimer = null; }
     return { serverUnreadCounts: server, pendingCounts: pending,
       unreadCounts: displayCountSnapshot(server, pending, state.accounts),
-      ...(typeof counts?.snoozed === 'number' ? { snoozedCount: counts.snoozed } : {}) };
+      ...(typeof counts?.snoozed === 'number' ? { snoozedCount: counts.snoozed } : {}),
+      ...(counts?.scheduled && typeof counts.scheduled.pending === 'number' ? {
+        scheduledCount: counts.scheduled.pending, scheduledAttention: Number(counts.scheduled.attention) || 0,
+      } : {}) };
   }),
-  adjustUnread: (accountId, delta) => {
+  // { undoable: true } marks a change the server only hears about once its undo window closes.
+  adjustUnread: (accountId, delta, { undoable = false } = {}) => {
     set(state => {
       if (state.isLocked) return {};
       const displayed = displayCountSnapshot(state.serverUnreadCounts, state.pendingCounts, state.accounts);
-      const pending = adjustCountPending(state.pendingCounts, displayed, accountId, delta);
+      const pending = adjustCountPending(state.pendingCounts, displayed, accountId, delta, Date.now(),
+        { commitDelayMs: undoable ? UNDO_COMMIT_DELAY_MS : 0 });
       return { pendingCounts: pending,
         unreadCounts: displayCountSnapshot(state.serverUnreadCounts, pending, state.accounts) };
     });
-    // Do not reset this timer on subsequent clicks: continuous activity cannot freeze counts.
+    // Not reset per click: when it fires, it re-arms for a window a later change extended.
     if (!pendingCountTimer) expirePendingCounts();
   },
-  decrementUnread: (accountId, count = 1) => get().adjustUnread(accountId, -count),
-  incrementUnread: (accountId, count = 1) => get().adjustUnread(accountId, count),
+  decrementUnread: (accountId, count = 1, options) => get().adjustUnread(accountId, -count, options),
+  incrementUnread: (accountId, count = 1, options) => get().adjustUnread(accountId, count, options),
 
   // Folder badges always show observed server values. Row-level read/move optimism
   // remains immediate; aggregate thread estimates must not overwrite these snapshots.
@@ -635,6 +710,10 @@ export const useStore = create((set, get) => ({
   adminTab: 'accounts', // 'accounts' | 'appearance' | 'integrations' | 'users'
   setShowAdmin: (v) => set({ showAdmin: v }),
   setAdminTab: (t) => set({ adminTab: t }),
+  // Settings > Accounts opened for one account from elsewhere (the sidebar's error label or
+  // menu): { accountId, action: 'focus' | 'signIn' }, consumed by the Accounts tab.
+  accountsIntent: null,
+  setAccountsIntent: (intent) => set({ accountsIntent: intent }),
 
   // Contacts view
   showContacts: false,
@@ -873,9 +952,11 @@ export const useStore = create((set, get) => ({
     schedulePrefSave({ categorizationEnabled: val });
   },
 
-  // Unread counts per category for the tab bar badges { primary: N, newsletter: N, ... }
+  // Per category of the Inbox, for the tab bar: unread { primary: N, newsletter: N, ... } and how
+  // many messages each holds (#597). A caller with only unread counts leaves the totals as they are.
   categoryCounts: {},
-  setCategoryCounts: (counts) => set({ categoryCounts: counts }),
+  categoryTotals: {},
+  setCategoryCounts: (counts, totals) => set(totals ? { categoryCounts: counts, categoryTotals: totals } : { categoryCounts: counts }),
   adjustCategoryCount: (category, delta) => set(state => {
     const key = category || 'primary';
     const current = state.categoryCounts[key] || 0;
@@ -1131,6 +1212,30 @@ export const useStore = create((set, get) => ({
     schedulePrefSave({ collapsedFolders: next });
   },
 
+  // Each folder's list order (#528, #196): { "<accountId or all>:<folder>": { sort, dir, starredFirst } }.
+  // A folder at the default order has no entry.
+  listSort: (() => {
+    try {
+      const v = JSON.parse(localStorage.getItem('mailflow_list_sort') || '{}');
+      return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+    } catch { return {}; }
+  })(),
+  setListOrder: (accountId, folder, order) => {
+    const key = listSortKey(accountId, folder);
+    // eslint-disable-next-line no-unused-vars
+    const { [key]: _old, ...rest } = get().listSort;
+    let next = isDefaultListOrder(order)
+      ? rest
+      : { ...rest, [key]: { sort: order.sort, dir: order.dir, starredFirst: Boolean(order.starredFirst) } };
+    // The server refuses more than 500 (and with them every preference saved alongside), so the
+    // folders sorted longest ago give way first.
+    const keys = Object.keys(next);
+    if (keys.length > 400) next = Object.fromEntries(keys.slice(keys.length - 400).map(k => [k, next[k]]));
+    localStorage.setItem('mailflow_list_sort', JSON.stringify(next));
+    set({ listSort: next });
+    schedulePrefSave({ listSort: next });
+  },
+
   // Favorite folders — [{ accountId, path }, ...] ordered by insertion
   favoriteFolders: (() => {
     try { return JSON.parse(localStorage.getItem('mailflow_favorite_folders') || '[]'); }
@@ -1291,6 +1396,10 @@ export const useStore = create((set, get) => ({
       if (Array.isArray(prefs.collapsedFolders)) {
         localStorage.setItem('mailflow_collapsed_folders', JSON.stringify(prefs.collapsedFolders));
         set({ collapsedFolders: prefs.collapsedFolders });
+      }
+      if (prefs.listSort && typeof prefs.listSort === 'object' && !Array.isArray(prefs.listSort)) {
+        localStorage.setItem('mailflow_list_sort', JSON.stringify(prefs.listSort));
+        set({ listSort: prefs.listSort });
       }
       if (Array.isArray(prefs.favoriteFolders)) {
         localStorage.setItem('mailflow_favorite_folders', JSON.stringify(prefs.favoriteFolders));

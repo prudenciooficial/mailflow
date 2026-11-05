@@ -36,6 +36,9 @@ export const SETUP_TABLES = [
   'plugin_account_config',
   'plugin_data',
   'push_subscriptions',
+  // User content that exists nowhere else, so even a setup-only backup carries it.
+  'scheduled_message_attachments',
+  'scheduled_messages',
   'snoozed_messages',
   'spam_models',
   'spam_training_deletions',
@@ -48,8 +51,10 @@ export const SETUP_TABLES = [
 ];
 // The local copy of the mail on the IMAP servers. Synced again after a restore that leaves it out.
 export const MAIL_CACHE_TABLES = ['folders', 'messages', 'unfetchable_uids'];
-// Short-lived tokens that are worthless minutes later.
-export const TRANSIENT_TABLES = ['ai_codex_device_flows', 'email_otp_tokens', 'password_reset_tokens'];
+// Short-lived tokens that are worthless minutes later, and API tokens: a restore must never
+// bring back a token revoked after the backup was taken. A restore also truncates users with
+// CASCADE, so it deletes every API token there is, and their owners have to create new ones.
+export const TRANSIENT_TABLES = ['ai_codex_device_flows', 'api_tokens', 'email_otp_tokens', 'password_reset_tokens'];
 // The record of which migrations shaped the schema the rows are written back into.
 export const SCHEMA_TABLES = ['schema_migrations'];
 
@@ -485,6 +490,34 @@ async function restoreLines(client, reader, { beforeWrite, onProgress }) {
       const here = await sequencePosition(client, name);
       const next = (BigInt(value) > here ? BigInt(value) : here) + 1n;
       await client.query(`ALTER SEQUENCE ${ident(name)} RESTART WITH ${next}`);
+    }
+    // The server the backup came from may still be running and sending, so a scheduled message
+    // it still holds must not go out from here as well. Claims and edit holds from that server
+    // are dropped, and a message that was being sent is settled by how far it got (as the
+    // scheduler's crash recovery would): one SMTP had accepted stays sending, unclaimed, for the
+    // sender to finish recording and never to send again; one handed to SMTP without an answer
+    // may have gone out and becomes uncertain, for the user to decide. One open for editing that
+    // had failed or may have gone out goes back to that (an uncertain one keeps its question and
+    // Mark as sent); every other message not yet sent comes back paused, for the user to resume.
+    // An edit hold's saved status goes with the hold.
+    if (present.has('scheduled_messages')) {
+      const released = `claim_token = NULL, claimed_at = NULL, edit_token = NULL, edit_lease_until = NULL, updated_at = NOW()`;
+      await client.query(
+        `UPDATE scheduled_messages SET status = status_before, status_before = NULL, ${released}
+          WHERE status = 'editing' AND status_before IN ('uncertain', 'failed')`,
+      );
+      await client.query(
+        `UPDATE scheduled_messages SET ${released}
+          WHERE status = 'sending' AND smtp_accepted_at IS NOT NULL`,
+      );
+      await client.query(
+        `UPDATE scheduled_messages SET status = 'uncertain', ${released}
+          WHERE status = 'sending' AND smtp_started_at IS NOT NULL AND smtp_accepted_at IS NULL`,
+      );
+      await client.query(
+        `UPDATE scheduled_messages SET status = 'paused', pause_reason = 'restored', status_before = NULL, ${released}
+          WHERE status IN ('scheduled', 'editing') OR (status = 'sending' AND smtp_accepted_at IS NULL)`,
+      );
     }
     await client.query('COMMIT');
   } catch (err) {

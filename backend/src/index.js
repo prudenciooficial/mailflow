@@ -10,10 +10,11 @@ import 'dotenv/config';
 import { redisClient } from './services/redis.js';
 import { parseTrustProxyHops } from './utils/trustProxy.js';
 import { buildSessionOptions } from './utils/sessionConfig.js';
-import { mountBodyParsers } from './middleware/bodyParsers.js';
+import { mountApiAuth } from './middleware/apiChain.js';
 
 import sendRoutes from './routes/send.js';
 import draftRoutes from './routes/draft.js';
+import scheduledRoutes from './routes/scheduled.js';
 import oauthRoutes from './routes/oauth.js';
 import integrationsRoutes, { loadIntegrationConfigs } from './routes/integrations.js';
 import authRoutes from './routes/auth.js';
@@ -36,6 +37,7 @@ import pluginsRoutes from './routes/plugins.js';
 import senderFaviconsRoutes from './routes/senderFavicons.js';
 import diagnosticsRoutes from './routes/diagnostics.js';
 import backupRoutes from './routes/backup.js';
+import apiTokenRoutes from './routes/apiTokens.js';
 import spamRoutes, { accountSpamRouter } from './routes/spam.js';
 import carddavRouter from './routes/carddav.js';
 import carddavAccountRouter from './routes/carddavAccount.js';
@@ -45,11 +47,12 @@ import { encryptExistingCredentials, query } from './services/db.js';
 import { runMigrations } from './services/migrations.js';
 import { parseVCard } from './utils/vcard.js';
 import { reloadAuthSettings } from './services/authLimiter.js';
-import { createWebSocketServer, setupWebSocket } from './services/websocket.js';
+import { closeWebSocketClients, createWebSocketServer, setupWebSocket } from './services/websocket.js';
 import { ImapManager } from './services/imapManager.js';
 import { getUpdateStatus } from './services/updateCheck.js';
 import { recordHttp } from './services/performanceMetrics.js';
-import { flushHeldSends } from './services/sendHold.js';
+import { shutDown } from './services/sendShutdown.js';
+import { startScheduledSender } from './services/scheduledSend.js';
 
 const packageMeta = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf-8'));
 let buildMeta = {};
@@ -132,36 +135,10 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'same-origin');
   next();
 });
-// Body parsers live in middleware/bodyParsers.js so they can be exercised by tests. The larger
-// limits are for signed-in requests only, so those paths load the session there first.
-mountBodyParsers(app, sessionMiddleware);
-app.use(sessionMiddleware);
-
-// CSRF defense-in-depth for the cookie-authenticated /api surface. A mutating
-// request must carry a custom header that a cross-site <form> cannot set and a
-// cross-origin fetch cannot send without a CORS preflight — which the CORS policy
-// above restricts to FRONTEND_URL. SameSite=lax cookies are the primary defense;
-// this closes same-site/subdomain and legacy-browser gaps. The external DAV server
-// (/carddav) and OAuth flows (/oauth) are mounted outside /api and use their own
-// auth, so they are intentionally not gated here.
-const CSRF_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-app.use('/api', (req, res, next) => {
-  if (CSRF_SAFE_METHODS.has(req.method)) return next();
-  if (req.get('X-Requested-With')) return next();
-  return res.status(403).json({ error: 'Missing required X-Requested-With header' });
-});
-
-// Screen-lock enforcement (#235). A locked session may only reach the endpoints
-// needed to render the lock screen, unlock, or sign out; everything else returns
-// 423 Locked until the PIN is verified (routes/auth.js sets req.session.locked).
-// Matches the full path (minus query) so it can't fail open on mount-relative paths.
-const LOCK_ALLOWED = new Set(['/api/auth/unlock', '/api/auth/logout', '/api/auth/me', '/api/health', '/api/version']);
-app.use('/api', (req, res, next) => {
-  if (req.session?.locked && !LOCK_ALLOWED.has(req.originalUrl.split('?')[0])) {
-    return res.status(423).json({ error: 'Locked', locked: true });
-  }
-  next();
-});
+// Who a request is and whether it may go on: API tokens, the body parsers, the session, the CSRF
+// header check, the screen lock and the token guards, in that order (middleware/apiChain.js, so
+// the tests run the same chain).
+mountApiAuth(app, sessionMiddleware);
 
 // Make imap manager available globally
 export const imapManager = new ImapManager(wss);
@@ -184,10 +161,12 @@ app.use('/api/spam', spamRoutes);
 app.use('/api/mail', mailRoutes);
 app.use('/api/mail', sendRoutes);
 app.use('/api/mail', draftRoutes);
+app.use('/api/mail', scheduledRoutes);
 app.use('/api/search', searchRoutes);
 app.use('/api/admin/backup', backupRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/totp', totpRoutes);
+app.use('/api/api-tokens', apiTokenRoutes);
 app.use('/api/rules', rulesRoutes);
 app.use('/api/block-list', blockListRoutes);
 app.use('/api/contacts', contactsRoutes);
@@ -269,6 +248,10 @@ await loadIntegrationConfigs();
 // Start background snooze watcher — polls every 60 seconds to restore snoozed messages
 imapManager.startSnoozeWatcher();
 
+// Send scheduled messages as they fall due (#543). Its first tick recovers sends a previous
+// process left unfinished, before it claims anything.
+startScheduledSender();
+
 // Schedule periodic CardDAV contact sync for any connected accounts.
 startCardavScheduler();
 
@@ -303,18 +286,16 @@ httpServer.listen(PORT, () => {
   console.log(`MailFlow backend running on port ${PORT}`);
 });
 
-function exitAfterClose(code) {
-  // A send held for its undo window lives only in this process: deliver it now rather than
-  // lose it with the restart (services/sendHold.js). Bounded to leave room for the rest.
-  const heldSendsFlushed = flushHeldSends(8000)
-    .catch(err => console.error('Flushing held sends failed:', err.message));
-  httpServer.close(async () => {
-    await heldSendsFlushed;
-    try { await redisClient.quit(); } catch { /* ignore */ }
-    process.exit(code);
+function exitAfterClose(code, { wsCode = 1001, wsReason = 'Shutting down' } = {}) {
+  // A send held for its undo window lives only in this process: it is delivered now rather than
+  // lost with the restart, and the scheduled sender's sends in flight finish (sendShutdown.js).
+  shutDown({
+    code,
+    httpServer,
+    closeClients: () => closeWebSocketClients(wss, wsCode, wsReason),
+    quit: () => redisClient.quit(),
+    exit: c => process.exit(c),
   });
-  // Force exit if graceful shutdown takes more than 10 s
-  setTimeout(() => process.exit(code || 1), 10_000).unref();
 }
 
 process.on('SIGTERM', () => {
@@ -328,8 +309,7 @@ process.on('SIGTERM', () => {
 // either way.
 export function restartAfterRestore() {
   console.log('Restore complete — restarting so every connection and cache starts from the restored data');
-  wss.clients.forEach(ws => ws.close(1012, 'Restarting'));
-  exitAfterClose(3);
+  exitAfterClose(3, { wsCode: 1012, wsReason: 'Restarting' });
 }
 
 process.on('unhandledRejection', (reason) => {

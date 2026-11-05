@@ -837,6 +837,44 @@ describe('Reply with AI in the toolbar', () => {
     assert.equal(data.subject, 'Re: First');
   });
 
+  // A phone's toolbar only just fits its buttons (#650), so there it is in More.
+  test('is in More on a phone', async () => {
+    // A phone's pane pages with SwipePager, which waits a frame, and jsdom has none.
+    globalThis.requestAnimationFrame ??= cb => setTimeout(() => cb(Date.now()), 0);
+    globalThis.cancelAnimationFrame ??= id => clearTimeout(id);
+    dom.window.requestAnimationFrame ??= globalThis.requestAnimationFrame;
+    dom.window.cancelAnimationFrame ??= globalThis.cancelAnimationFrame;
+    api.ai.status = async () => ({ enabled: true, features: { compose: true, summarize: true } });
+    await React.act(async () => { root.render(null); });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    dom.window.innerWidth = 375;
+    const phone = createRoot(container);
+    const click = async el => {
+      await React.act(async () => { el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+      await React.act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    };
+    try {
+      await React.act(async () => {
+        useStore.getState().setSelectedMessage('a1');
+        phone.render(React.createElement(MessagePane));
+      });
+      await React.act(async () => { await new Promise(r => setTimeout(r, 0)); });
+      assert.ok(!container.querySelector('button[aria-label="compose.toolbar.aiReply"]'), 'not a toolbar button');
+      await click(container.querySelector('button[aria-label="message.more"]'));
+      const items = [...container.querySelectorAll('[role="menuitem"]')];
+      assert.equal(items[1]?.textContent, 'compose.toolbar.aiReply', 'after the read toggle');
+      await click(items[1]);
+      assert.equal(useStore.getState().composeData?.aiReply, true);
+      assert.equal(useStore.getState().composeData.subject, 'Re: First');
+    } finally {
+      await React.act(async () => { useStore.getState().closeCompose(); });
+      await React.act(async () => phone.unmount());
+      container.remove();
+      dom.window.innerWidth = 1024;
+    }
+  });
+
   test('is not offered when the AI does not write emails, or the user writes in plain text', async () => {
     await show({ compose: false });
     assert.equal(button(), null);
@@ -875,11 +913,63 @@ describe('the next message opens after the pane removes the open one', () => {
     assert.equal(useStore.getState().selectedMessageId, 'a1');
   });
 
+  // #630: the Undo put the message back into whatever list was showing by then.
+  test('Undo of Archive puts the message back into its list, not into one opened since', async () => {
+    const undoArchive = () => {
+      const toast = useStore.getState().notifications.findLast(n => n.title === 'message.archived.title');
+      toast.onUndo();
+      useStore.getState().removeNotification(toast.id);
+    };
+    useStore.setState({ selectedAccountId: 'acct', selectedFolder: 'INBOX' });
+    await show('b2');
+    await click(paneButton('message.archive'));
+    undoArchive();
+    assert.deepEqual(useStore.getState().messages.map(m => m.id).sort(), ['a1', 'b2', 'c3']);
+
+    await show('b2');
+    await click(paneButton('message.archive'));
+    useStore.setState({ selectedFolder: 'Sent' });
+    useStore.getState().setMessages([]);
+    undoArchive();
+    assert.deepEqual(useStore.getState().messages.map(m => m.id), []);
+    useStore.setState({ selectedFolder: 'INBOX' });
+  });
+
   test('"back to the list" leaves the pane empty, as before', async () => {
     await show('b2', 'list');
     await click(paneButton('message.delete'));
     assert.equal(useStore.getState().selectedMessageId, null);
     useStore.setState({ afterRemove: 'next' });
+  });
+});
+
+// #701: the pane's Delete reaches the server only when its undo window closes, so a count the
+// server reports in the meantime still includes the message. It must not put it back on the badge.
+describe('the badge after the pane deletes the last unread message', () => {
+  const paneButton = title => [...document.querySelectorAll('button')].find(b => (b.getAttribute('title') || '').split(' (')[0] === title);
+  const counts = (n, revision) => ({ byAccount: { acct: n }, snapshots: { acct: { revision, known: true, stale: false, observedAt: new Date().toISOString() } } });
+
+  test('a count observed before the delete was sent does not bring the badge back to 1', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    t.after(() => {
+      // Cancel the delete still waiting out its undo window, and leave the toasts as they were.
+      const toast = useStore.getState().notifications.find(n => n.title === 'messageList.deleted.title');
+      toast?.onUndo();
+      if (toast) useStore.getState().removeNotification(toast.id);
+      useStore.setState({ afterRemove: 'next' });
+    });
+    const unread = { ...MSG_A, id: 'u701', uid: 701, subject: 'Last unread', is_read: false };
+    useStore.setState({ afterRemove: 'list', searchQuery: '' });
+    useStore.getState().setMessages([unread]);
+    useStore.getState().setUnreadCounts(counts(1, '7010'));
+    await React.act(async () => { useStore.getState().setSelectedMessage(unread.id); });
+    await React.act(async () => { root.render(React.createElement(MessagePane)); });
+    await React.act(async () => { paneButton('message.delete').dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+    assert.equal(useStore.getState().unreadCounts.byAccount.acct, 0);
+    // Past the settle floor of a change sent at the click, before this one is even sent.
+    t.mock.timers.tick(8000);
+    useStore.getState().setUnreadCounts(counts(1, '7011'));
+    assert.equal(useStore.getState().unreadCounts.byAccount.acct, 0);
   });
 });
 
@@ -908,6 +998,42 @@ describe('the Bcc line', () => {
   test('shows no Bcc line when there is none', async () => {
     const text = await open('sent-nobcc', []);
     assert.doesNotMatch(text, /Bcc/);
+  });
+});
+
+// In the grouped list a conversation row is labeled with its first sender and subject, but it opens
+// its newest message, which the pane shows, and allows images from, as that message's own.
+describe('a conversation row in the grouped list', () => {
+  const realFetch = globalThis.fetch;
+  after(() => { globalThis.fetch = realFetch; });
+
+  test('shows and acts on the opened message\'s own sender and subject', async () => {
+    const posts = [];
+    globalThis.fetch = async (url, opts = {}) => {
+      if (String(url).includes('/messages/row-latest/body')) {
+        return { ok: true, status: 200, json: async () => ({ html: '<p>Latest message body</p>', text: 'Latest message body', attachments: [], hasBlockedRemoteImages: true }) };
+      }
+      if (opts.method === 'POST') posts.push({ url: String(url), body: JSON.parse(opts.body || '{}') });
+      return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+    };
+    const row = { ...MSG_A, id: 'row-latest', thread_id: 't1', message_count: 2,
+      subject: 'Question', from_name: 'Opener', from_email: 'opener@x.z',
+      reply_subject: 'Re: Question', reply_from_name: 'Latest Person', reply_from_email: 'latest@x.z' };
+    useStore.getState().setMessages([row]);
+    await React.act(async () => { useStore.getState().setSelectedMessage('row-latest'); });
+    await React.act(async () => { root.render(React.createElement(MessagePane)); });
+    await React.act(async () => { await new Promise(r => setTimeout(r, 30)); });
+    const text = document.getElementById('root').textContent;
+    assert.match(text, /Latest Person/);
+    assert.match(text, /latest@x\.z/);
+    assert.match(text, /Re: Question/);
+    assert.doesNotMatch(text, /Opener|opener@x\.z/);
+
+    const allow = [...document.querySelectorAll('button')].find(b => b.textContent === 'message.allowSender');
+    assert.ok(allow, 'the remote images notice offers to allow the sender');
+    await React.act(async () => { allow.click(); await new Promise(r => setTimeout(r, 10)); });
+    const added = posts.find(p => p.url.includes('/auth/preferences/whitelist-add'));
+    assert.deepEqual(added?.body, { type: 'address', value: 'latest@x.z' });
   });
 });
 
@@ -1130,5 +1256,224 @@ describe('the arrows on a phone', () => {
       container.remove();
       dom.window.innerWidth = 1024;
     }
+  });
+});
+
+// "Mark as unread" from the reading pane toolbar (#683): the toolbar button vanished once it had
+// worked, and the row's context menu, which reads unread_count, still offered "Mark as unread"
+// because the open had set unread_count to 0 and the pane changed only is_read.
+describe('the toolbar read toggle (#683)', () => {
+  const ContextMenuPromise = import('./ContextMenu.jsx');
+  const click = (el) => el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+
+  async function openRead(t, extra = {}) {
+    // As the list leaves a row it marked read on open: is_read true, unread_count 0.
+    const msg = { ...MSG_A, id: 'toggle-683', uid: 683, is_read: true, unread_count: 0, ...extra };
+    const bulkRead = t.mock.method(api, 'bulkRead', async () => ({}));
+    await React.act(async () => { root.render(null); });
+    await React.act(async () => {
+      useStore.getState().setMessages([msg]);
+      useStore.getState().setSelectedMessage(msg.id);
+      root.render(React.createElement(MessagePane));
+    });
+    return { msg, bulkRead };
+  }
+
+  const toolbarButton = (title) => [...document.querySelectorAll('button.btn-press')].find(b => b.title === title);
+
+  async function menuLabels(message) {
+    const ContextMenu = (await ContextMenuPromise).default;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const menuRoot = createRoot(host);
+    await React.act(async () => {
+      menuRoot.render(React.createElement(ContextMenu, { x: 0, y: 0, message, onClose() {}, onAction() {} }));
+    });
+    const text = host.textContent;
+    await React.act(async () => menuRoot.unmount());
+    host.remove();
+    return text;
+  }
+
+  test('after Mark as unread the toolbar offers Mark as read instead of nothing', async (t) => {
+    const { msg, bulkRead } = await openRead(t);
+    const unreadBtn = toolbarButton('contextMenu.markUnread');
+    assert.ok(unreadBtn, 'a read message offers Mark as unread');
+    await React.act(async () => { click(unreadBtn); });
+    assert.deepEqual(bulkRead.mock.calls[0].arguments, [[msg.id], false]);
+    assert.equal(toolbarButton('contextMenu.markUnread'), undefined);
+    const readBtn = toolbarButton('contextMenu.markRead');
+    assert.ok(readBtn, 'the button stays, now offering Mark as read');
+    await React.act(async () => { click(readBtn); });
+    assert.deepEqual(bulkRead.mock.calls[1].arguments, [[msg.id], true]);
+    assert.equal(useStore.getState().messages[0].is_read, true);
+    assert.ok(toolbarButton('contextMenu.markUnread'), 'and back again');
+  });
+
+  test('toolbar Mark as read cancels a delayed read the list scheduled on open', async (t) => {
+    // The list registers its read-on-open delay by message id; without the cancel the delay
+    // ran out after the manual read and marked the message read a second time.
+    const { scheduleMarkReadTimer } = await import('../utils/markRead.js');
+    const { msg, bulkRead } = await openRead(t, { is_read: false, unread_count: 1 });
+    let delayedRan = 0;
+    scheduleMarkReadTimer(msg.id, () => { delayedRan += 1; }, 30);
+    await React.act(async () => { click(toolbarButton('contextMenu.markRead')); });
+    await React.act(async () => { await new Promise(r => setTimeout(r, 60)); });
+    assert.equal(delayedRan, 0, 'the pending delayed read was cancelled');
+    assert.deepEqual(bulkRead.mock.calls.map(c => c.arguments[1]), [true]);
+  });
+
+  test('the toolbar toggle keeps the GTD rail copy of the thread in step', async (t) => {
+    const { msg } = await openRead(t, { message_id: '<gtd-683@example.com>' });
+    const rail = { ...msg, id: 'rail-683', is_read: true };
+    await React.act(async () => { useStore.setState({ gtdSections: { reference: { threads: [rail] } } }); });
+    try {
+      await React.act(async () => { click(toolbarButton('contextMenu.markUnread')); });
+      assert.equal(useStore.getState().gtdSections.reference.threads[0].is_read, false);
+      await React.act(async () => { click(toolbarButton('contextMenu.markRead')); });
+      assert.equal(useStore.getState().gtdSections.reference.threads[0].is_read, true);
+    } finally {
+      await React.act(async () => { useStore.setState({ gtdSections: null }); });
+    }
+  });
+
+  test("the row's context menu offers Mark as read once the pane marked it unread", async (t) => {
+    await openRead(t);
+    await React.act(async () => { click(toolbarButton('contextMenu.markUnread')); });
+    const row = useStore.getState().messages[0];
+    assert.equal(row.is_read, false);
+    assert.equal(row.unread_count, 1, 'unread_count follows is_read');
+    const labels = await menuLabels(row);
+    assert.ok(labels.includes('contextMenu.markRead'), `menu offers Mark as read, got ${labels}`);
+    assert.ok(!labels.includes('contextMenu.markUnread'));
+  });
+});
+
+// A read still in flight when the reader marks the message unread (the open's read waits on the
+// IMAP STORE, so its reply can easily land after the click). Its reply used to record a grace
+// entry anyway, and the next list refresh within 10 seconds turned the message read again, so
+// the row's menu went back to offering "Mark as unread". The guard also marked a conversation
+// row read without bringing its unread_count down, so the menu offered "Mark as read" for a row
+// shown read.
+describe('a read in flight and the toolbar read toggle', () => {
+  const ContextMenuPromise = import('./ContextMenu.jsx');
+  const click = (el) => el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  const toolbarButton = (title) => [...document.querySelectorAll('button.btn-press')].find(b => b.title === title);
+
+  async function menuLabels(message) {
+    const ContextMenu = (await ContextMenuPromise).default;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const menuRoot = createRoot(host);
+    await React.act(async () => {
+      menuRoot.render(React.createElement(ContextMenu, { x: 0, y: 0, message, onClose() {}, onAction() {} }));
+    });
+    const text = host.textContent;
+    await React.act(async () => menuRoot.unmount());
+    host.remove();
+    return text;
+  }
+
+  // An unread row in the pane, and a bulkRead whose reads wait until the test lets them answer.
+  async function openUnread(t, extra = {}) {
+    const msg = { ...MSG_A, id: 'race-read', uid: 684, is_read: false, unread_count: 1, ...extra };
+    const reads = [];
+    const bulkRead = t.mock.method(api, 'bulkRead', (ids, read) => (read
+      ? new Promise((resolve, reject) => reads.push({ resolve, reject }))
+      : Promise.resolve({})));
+    await React.act(async () => { root.render(null); });
+    await React.act(async () => {
+      useStore.getState().setMessages([msg]);
+      useStore.getState().setSelectedMessage(msg.id);
+      root.render(React.createElement(MessagePane));
+    });
+    return { msg, reads, bulkRead };
+  }
+  const settle = async (fn) => { await React.act(async () => { fn(); await new Promise(r => setTimeout(r, 0)); }); };
+  // The list's refresh: the server's rows through the list's read guard into the store.
+  const refreshWith = async (serverRow) => {
+    const { applyReadGuard } = await import('../utils/pendingReads.js');
+    await React.act(async () => { useStore.getState().setMessages(applyReadGuard([serverRow])); });
+    return useStore.getState().messages[0];
+  };
+
+  test('Mark as unread while the open\'s read is in flight: a refresh after its reply leaves it unread', async (t) => {
+    const { applyMarkRead } = await import('../utils/markRead.js');
+    const { msg, reads } = await openUnread(t);
+    await settle(() => applyMarkRead(msg));
+    await settle(() => click(toolbarButton('contextMenu.markUnread')));
+    await settle(() => reads[0].resolve({}));
+
+    const row = await refreshWith({ ...msg, is_read: false, unread_count: 1 });
+    assert.equal(row.is_read, false, 'the refresh does not turn it read again');
+    const labels = await menuLabels(row);
+    assert.ok(labels.includes('contextMenu.markRead'), `menu offers Mark as read, got ${labels}`);
+    assert.ok(toolbarButton('contextMenu.markRead'), 'and so does the toolbar');
+  });
+
+  test('the in-flight read failing after Mark as unread does not count the message unread twice', async (t) => {
+    const { applyMarkRead } = await import('../utils/markRead.js');
+    const { msg, reads } = await openUnread(t);
+    const adjust = t.mock.method(useStore.getState(), 'adjustUnread');
+    await settle(() => applyMarkRead(msg));
+    await settle(() => click(toolbarButton('contextMenu.markUnread')));
+    t.mock.method(console, 'error', () => {});
+    await settle(() => reads[0].reject(new Error('IMAP down')));
+    assert.deepEqual(adjust.mock.calls.map(c => c.arguments[1]), [-1, 1], 'read once, unread once, and no roll-back on top');
+    assert.equal(useStore.getState().messages[0].is_read, false);
+  });
+
+  test('Mark as read from the toolbar, then a stale refresh: the row is read in every view', async (t) => {
+    const { msg, reads } = await openUnread(t, { message_count: 2 });
+    await settle(() => click(toolbarButton('contextMenu.markRead')));
+    assert.equal(reads.length, 1);
+
+    const row = await refreshWith({ ...msg, is_read: false, unread_count: 1 });
+    assert.equal(row.is_read, true);
+    assert.equal(row.unread_count, 0, 'unread_count comes down with is_read');
+    const labels = await menuLabels(row);
+    assert.ok(labels.includes('contextMenu.markUnread'), `menu offers Mark as unread, got ${labels}`);
+    assert.ok(toolbarButton('contextMenu.markUnread'));
+    await settle(() => reads[0].resolve({}));
+  });
+});
+
+// #596: in List first the open message has a Back bar, as on a phone, and Back returns to the list.
+describe('List first back bar', () => {
+  const backButton = () => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'common.back');
+  test('shown in List first, and Back goes back in history', async () => {
+    // The pane calls the global history, as the phone's Back does; this environment has none.
+    const realHistory = globalThis.history;
+    let backs = 0;
+    globalThis.history = { state: { mailflow: 'message' }, back: () => { backs += 1; } };
+    try {
+      await React.act(async () => { useStore.setState({ layout: 'list', messages: [MSG_A, MSG_B] }); useStore.getState().setSelectedMessage('a1'); });
+      await React.act(async () => { root.render(React.createElement(MessagePane)); });
+      assert.ok(backButton(), 'a Back button');
+      await React.act(async () => { backButton().click(); });
+      assert.equal(backs, 1);
+    } finally {
+      globalThis.history = realHistory;
+    }
+  });
+  test('without the opened message\'s history entry, Back closes it instead of leaving MailFlow', async () => {
+    // Opened before switching to List first, or restored after unlocking: no entry was pushed.
+    const realHistory = globalThis.history;
+    let backs = 0;
+    globalThis.history = { state: null, back: () => { backs += 1; } };
+    try {
+      await React.act(async () => { useStore.setState({ layout: 'list', messages: [MSG_A, MSG_B] }); useStore.getState().setSelectedMessage('a1'); });
+      await React.act(async () => { root.render(React.createElement(MessagePane)); });
+      await React.act(async () => { backButton().click(); });
+      assert.equal(backs, 0);
+      assert.equal(useStore.getState().selectedMessageId, null);
+    } finally {
+      globalThis.history = realHistory;
+    }
+  });
+  test('not in a layout with a reading pane', async () => {
+    await React.act(async () => { useStore.getState().setSelectedMessage('a1'); });
+    await React.act(async () => { useStore.setState({ layout: 'comfortable' }); });
+    assert.equal(backButton(), undefined);
   });
 });
